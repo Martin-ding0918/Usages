@@ -206,8 +206,31 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
+          python3 - "$VER" > /tmp/release-notes.md <<'PY'
+          import re, sys
+          ver = sys.argv[1]
+          try:
+              text = open("CHANGELOG.md", encoding="utf-8").read()
+          except FileNotFoundError:
+              sys.exit(0)
+          pattern = re.compile(rf"^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)", re.M | re.S)
+          m = pattern.search(text)
+          if m:
+              body = m.group(1).strip()
+              body = re.sub(r"\n+---\s*$", "", body).strip()
+              print(body)
+          PY
+
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist-apks/*.apk --clobber
+            if [ -s /tmp/release-notes.md ]; then
+              gh release edit "$TAG" --notes-file /tmp/release-notes.md
+            fi
+          elif [ -s /tmp/release-notes.md ]; then
+            gh release create "$TAG" dist-apks/*.apk \
+              --title "Usages ${TAG}" \
+              --notes-file /tmp/release-notes.md
           else
             gh release create "$TAG" dist-apks/*.apk \
               --title "Usages ${TAG}" \

@@ -29,3 +29,7 @@
   - `KEYSTORE_PASSWORD`（或 `RELEASE_KEYSTORE_PASSWORD`）：Keystore 密码
   - `KEY_ALIAS`（或 `RELEASE_KEY_ALIAS`）：Key 别名
   - `KEY_PASSWORD`（或 `RELEASE_KEY_PASSWORD`）：Key 密码
+
+## 更新日志
+
+完整版本变更记录请查看 [CHANGELOG.md](./CHANGELOG.md)。
