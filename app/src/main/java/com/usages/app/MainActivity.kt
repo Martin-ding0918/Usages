@@ -2,14 +2,18 @@ package com.usages.app
 
 import android.Manifest
 import android.content.Context
+import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Dashboard
@@ -19,6 +23,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -27,14 +32,18 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.usages.app.feature.dashboard.DashboardScreen
 import com.usages.app.feature.nodes.NodesScreen
 import com.usages.app.feature.settings.SettingsScreen
+import com.usages.app.ui.theme.UsagesTheme
 import com.usages.app.worker.QuotaAlertManager
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT)
+        )
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme()) {
+            UsagesTheme {
                 UsagesRootApp()
             }
         }
@@ -55,6 +64,8 @@ private fun UsagesRootApp(vm: MainViewModel = viewModel()) {
     val isBatchTestingNodes by vm.isBatchTestingNodes.collectAsStateWithLifecycle()
     val nodeStatus by vm.nodeStatusMessage.collectAsStateWithLifecycle()
     val antigravityOAuthState by vm.antigravityOAuthState.collectAsStateWithLifecycle()
+    val updateState by vm.updateState.collectAsStateWithLifecycle()
+    val backupState by vm.backupState.collectAsStateWithLifecycle()
 
     var hasNotificationPermission by remember {
         mutableStateOf(QuotaAlertManager.hasNotificationPermission(context))
@@ -66,7 +77,6 @@ private fun UsagesRootApp(vm: MainViewModel = viewModel()) {
         hasNotificationPermission = granted || QuotaAlertManager.hasNotificationPermission(context)
     }
 
-    // Re-check notification permission when returning from system Settings
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
@@ -77,7 +87,6 @@ private fun UsagesRootApp(vm: MainViewModel = viewModel()) {
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    // Prompt for POST_NOTIFICATIONS once on first launch on Android 13+
     LaunchedEffect(Unit) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasNotificationPermission) {
             val prefs = context.getSharedPreferences("usages_ui_prefs", Context.MODE_PRIVATE)
@@ -95,8 +104,13 @@ private fun UsagesRootApp(vm: MainViewModel = viewModel()) {
     }
 
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         bottomBar = {
-            NavigationBar {
+            NavigationBar(
+                containerColor = MaterialTheme.colorScheme.surface,
+                tonalElevation = 0.dp
+            ) {
                 NavigationBarItem(
                     selected = selectedTab == 0,
                     onClick = { selectedTab = 0 },
@@ -118,13 +132,18 @@ private fun UsagesRootApp(vm: MainViewModel = viewModel()) {
             }
         }
     ) { innerPadding ->
-        Box(modifier = Modifier.padding(innerPadding)) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(bottom = innerPadding.calculateBottomPadding())
+        ) {
             when (selectedTab) {
                 0 -> DashboardScreen(
                     accounts = accounts,
                     nodes = nodes,
                     isRefreshing = isRefreshing,
                     antigravityOAuthState = antigravityOAuthState,
+                    observeAccountHistory = { vm.observeAccountHistory(it) },
                     onRefreshAll = { vm.refreshAll(force = true) },
                     onRefreshAccount = { vm.refreshAccount(it) },
                     onAddAccount = { type, label, cred, policy, endpoint ->
@@ -133,6 +152,7 @@ private fun UsagesRootApp(vm: MainViewModel = viewModel()) {
                     onUpdateAccount = { accountId, label, policy, endpoint, newCred ->
                         vm.updateAccount(accountId, label, policy, endpoint, newCred)
                     },
+                    onReorderAccounts = { vm.reorderAccounts(it) },
                     onDeleteAccount = { vm.deleteAccount(it) },
                     onStartAntigravityWebLogin = { policy, onOpenUrl ->
                         vm.startAntigravityWebLogin(policy, onOpenUrl)
@@ -164,6 +184,8 @@ private fun UsagesRootApp(vm: MainViewModel = viewModel()) {
                 else -> SettingsScreen(
                     settings = settings,
                     hasNotificationPermission = hasNotificationPermission,
+                    updateState = updateState,
+                    backupState = backupState,
                     onRequestNotificationPermission = { requestNotificationPermissionIfNeeded() },
                     onUpdateSettings = { updated ->
                         if ((!settings.enableLowQuotaAlert && updated.enableLowQuotaAlert) ||
@@ -172,7 +194,13 @@ private fun UsagesRootApp(vm: MainViewModel = viewModel()) {
                             requestNotificationPermissionIfNeeded()
                         }
                         vm.updateSettings(updated)
-                    }
+                    },
+                    onCheckForUpdate = { vm.checkForAppUpdate() },
+                    onDismissUpdateState = { vm.dismissUpdateState() },
+                    onExportBackup = { uri, pass -> vm.exportBackupToUri(uri, pass) },
+                    onInspectBackup = { uri, pass -> vm.inspectBackupFromUri(uri, pass) },
+                    onConfirmRestoreBackup = { preview, mode -> vm.confirmRestoreBackup(preview, mode) },
+                    onResetBackupState = { vm.resetBackupState() }
                 )
             }
         }

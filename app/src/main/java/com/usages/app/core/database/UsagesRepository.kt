@@ -5,11 +5,15 @@ import android.net.Uri
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.*
 import androidx.datastore.preferences.preferencesDataStore
+import com.usages.app.BuildConfig
 import com.usages.app.core.model.*
 import com.usages.app.core.network.HttpClientFactory
 import com.usages.app.core.proxy.NodeUriParser
 import com.usages.app.core.proxy.ProxyEngine
 import com.usages.app.core.security.CredentialStore
+import com.usages.app.core.update.AppUpdateCheckResult
+import com.usages.app.core.update.AppUpdateChecker
+import com.usages.app.core.util.QuotaTrendAnalyzer
 import com.usages.app.provider.antigravity.AntigravityOAuthManager
 import com.usages.app.provider.antigravity.AntigravityOAuthResult
 import com.usages.app.provider.antigravity.AntigravityOAuthSession
@@ -27,6 +31,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.abs
 
 private val Context.settingsDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "usages_settings"
@@ -37,7 +42,8 @@ data class AccountWithQuota(
     val snapshot: ProviderQuotaSnapshot?,
     val lastError: String?,
     val updatedAtEpochMs: Long?,
-    val resolvedNodeName: String?
+    val resolvedNodeName: String?,
+    val trendMetrics: Map<String, WindowTrendMetrics> = emptyMap()
 )
 
 class UsagesRepository(
@@ -55,6 +61,7 @@ class UsagesRepository(
     private val subscriptionDao = database.subscriptionDao()
     private val accountDao = database.accountDao()
     private val snapshotDao = database.quotaSnapshotDao()
+    private val historyDao = database.quotaHistoryDao()
 
     private val keyRefreshInterval = longPreferencesKey("refresh_interval_min")
     private val keyAlertThreshold = intPreferencesKey("alert_threshold_pct")
@@ -90,14 +97,23 @@ class UsagesRepository(
         list.map { it.toDomain() }
     }
 
+    private val recentHistoryFlow: Flow<List<QuotaHistoryPoint>> =
+        historyDao.observeSince(System.currentTimeMillis() - HISTORY_RETENTION_MS).map { rows ->
+            rows.map { it.toDomain() }
+        }
+
     val accountsWithQuotaFlow: Flow<List<AccountWithQuota>> = combine(
         accountDao.observeEnabled(),
         snapshotDao.observeAll(),
-        nodeDao.observeAll()
-    ) { accounts, snapshots, nodes ->
+        nodeDao.observeAll(),
+        recentHistoryFlow
+    ) { accounts, snapshots, nodes, history ->
         val snapMap = snapshots.associateBy { it.accountId }
         val nodeMap = nodes.associateBy { it.id }
         val defaultNode = nodes.firstOrNull { it.isDefault }
+        val historyByAccount = history.groupBy { it.accountId }
+        val nowMs = System.currentTimeMillis()
+
         accounts.map { accEntity ->
             val account = accEntity.toDomain()
             val snapEntity = snapMap[account.accountId]
@@ -109,17 +125,54 @@ class UsagesRepository(
                 is RoutePolicy.DefaultNode -> defaultNode?.name ?: "未选默认节点"
                 is RoutePolicy.SpecificNode -> nodeMap[policy.nodeId]?.name ?: "节点已删除"
             }
+            val accHistory = historyByAccount[account.accountId].orEmpty()
+            val trends = parsedSnap?.windows?.associate { window ->
+                window.label to QuotaTrendAnalyzer.analyzeWindow(window, accHistory, nowMs = nowMs)
+            }.orEmpty()
+
             AccountWithQuota(
                 account = account,
                 snapshot = parsedSnap,
                 lastError = snapEntity?.lastError,
                 updatedAtEpochMs = snapEntity?.updatedAtEpochMs,
-                resolvedNodeName = nodeName
+                resolvedNodeName = nodeName,
+                trendMetrics = trends
             )
         }
     }
 
     suspend fun getAccountsWithQuotaOnce(): List<AccountWithQuota> = accountsWithQuotaFlow.first()
+
+    fun observeAccountHistory(accountId: String, days: Int = 7): Flow<List<QuotaHistoryPoint>> {
+        val sinceMs = System.currentTimeMillis() - days * 86_400_000L
+        return historyDao.observeForAccountSince(accountId, sinceMs).map { list ->
+            list.map { it.toDomain() }
+        }
+    }
+
+    // region App Update
+
+    suspend fun checkForAppUpdate(currentVersion: String = BuildConfig.VERSION_NAME): Result<AppUpdateCheckResult> =
+        withContext(Dispatchers.IO) {
+            val directAttempt = runCatching {
+                val client = httpClientFactory.create(null)
+                AppUpdateChecker.fetchLatestRelease(client, currentVersion)
+            }
+            if (directAttempt.isSuccess) {
+                return@withContext directAttempt
+            }
+
+            // Fall back to user's proxy nodes if direct GitHub API access failed (e.g. China network)
+            val hasNodes = nodeDao.getAll().isNotEmpty()
+            if (!hasNodes) {
+                return@withContext directAttempt
+            }
+            executeWithRoutePolicy(RoutePolicy.DefaultNode) { client ->
+                AppUpdateChecker.fetchLatestRelease(client, currentVersion)
+            }
+        }
+
+    // endregion
 
     // region Nodes & Subscriptions
 
@@ -291,13 +344,15 @@ class UsagesRepository(
         val accountId = UUID.randomUUID().toString()
         val credKey = "cred_$accountId"
         credentialStore.saveSecret(credKey, credential)
+        val nextSortOrder = accountDao.getMaxSortOrder() + 1
         val config = AccountConfig(
             accountId = accountId,
             providerType = providerType,
             label = label.ifBlank { providerType.displayName },
             routePolicy = routePolicy,
             credentialKey = credKey,
-            customEndpoint = customEndpoint?.takeIf { it.isNotBlank() }
+            customEndpoint = customEndpoint?.takeIf { it.isNotBlank() },
+            sortOrder = nextSortOrder
         )
         accountDao.upsert(config.toEntity())
         return config
@@ -324,6 +379,12 @@ class UsagesRepository(
         return updated.toDomain()
     }
 
+    suspend fun reorderAccounts(orderedAccountIds: List<String>) {
+        orderedAccountIds.forEachIndexed { index, accountId ->
+            accountDao.updateSortOrder(accountId, index)
+        }
+    }
+
     suspend fun updateAccountRoute(accountId: String, policy: RoutePolicy) {
         val existing = accountDao.getById(accountId) ?: return
         accountDao.upsert(existing.copy(routePolicyJson = json.encodeToString(policy)))
@@ -336,6 +397,7 @@ class UsagesRepository(
         }
         accountDao.deleteById(accountId)
         snapshotDao.deleteByAccountId(accountId)
+        historyDao.deleteByAccountId(accountId)
         onAccountDeleted(accountId)
     }
 
@@ -385,6 +447,7 @@ class UsagesRepository(
                     notifiedWindowsJson = cached?.notifiedWindowsJson
                 )
             )
+            recordHistorySamples(account.accountId, snapshot, now)
             onSnapshotUpdated(account, snapshot, notifiedMap)
         }.onFailure { err ->
             snapshotDao.upsert(
@@ -400,6 +463,36 @@ class UsagesRepository(
         }
 
         return result
+    }
+
+    private suspend fun recordHistorySamples(
+        accountId: String,
+        snapshot: ProviderQuotaSnapshot,
+        nowMs: Long
+    ) {
+        snapshot.windows.forEach { window ->
+            val latest = historyDao.getLatest(accountId, window.label)
+            val shouldRecord = when {
+                latest == null -> true
+                (nowMs - latest.recordedAtEpochMs) >= HISTORY_SAMPLE_MIN_INTERVAL_MS -> true
+                abs(window.usedPercent - latest.usedPercent) >= 1.0f -> true
+                window.resetAtEpochMs != null && latest.resetAtEpochMs != null &&
+                    abs(window.resetAtEpochMs - latest.resetAtEpochMs) > 5 * 60_000L -> true
+                else -> false
+            }
+            if (shouldRecord) {
+                historyDao.insert(
+                    QuotaHistoryEntity(
+                        accountId = accountId,
+                        windowLabel = window.label,
+                        usedPercent = window.usedPercent,
+                        resetAtEpochMs = window.resetAtEpochMs,
+                        recordedAtEpochMs = nowMs
+                    )
+                )
+            }
+        }
+        historyDao.pruneOlderThan(nowMs - HISTORY_RETENTION_MS)
     }
 
     suspend fun markNotifiedWindows(accountId: String, notifiedWindows: Map<String, Long>) {
@@ -560,7 +653,8 @@ class UsagesRepository(
             .getOrDefault(RoutePolicy.DefaultNode),
         credentialKey = credentialKey,
         customEndpoint = customEndpoint,
-        isEnabled = isEnabled
+        isEnabled = isEnabled,
+        sortOrder = sortOrder
     )
 
     private fun AccountConfig.toEntity() = AccountEntity(
@@ -570,12 +664,23 @@ class UsagesRepository(
         routePolicyJson = json.encodeToString(routePolicy),
         credentialKey = credentialKey,
         customEndpoint = customEndpoint,
-        isEnabled = isEnabled
+        isEnabled = isEnabled,
+        sortOrder = sortOrder
+    )
+
+    private fun QuotaHistoryEntity.toDomain() = QuotaHistoryPoint(
+        accountId = accountId,
+        windowLabel = windowLabel,
+        usedPercent = usedPercent,
+        resetAtEpochMs = resetAtEpochMs,
+        recordedAtEpochMs = recordedAtEpochMs
     )
 
     companion object {
         private const val DEBOUNCE_MS = 30_000L
         private const val BATCH_TEST_CONCURRENCY = 3
         private const val MAX_FAILOVER_NODES = 3
+        private const val HISTORY_RETENTION_MS = 7 * 86_400_000L
+        private const val HISTORY_SAMPLE_MIN_INTERVAL_MS = 10 * 60_000L
     }
 }

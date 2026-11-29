@@ -1,15 +1,20 @@
 package com.usages.app
 
 import android.app.Application
+import android.net.Uri
 import androidx.glance.appwidget.updateAll
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.usages.app.core.backup.BackupPreview
+import com.usages.app.core.backup.RestoreMode
 import com.usages.app.core.database.AccountWithQuota
 import com.usages.app.core.model.AppSettings
 import com.usages.app.core.model.ProviderType
 import com.usages.app.core.model.ProxyNode
+import com.usages.app.core.model.QuotaHistoryPoint
 import com.usages.app.core.model.RoutePolicy
 import com.usages.app.core.model.SubscriptionSource
+import com.usages.app.core.update.AppUpdateCheckResult
 import com.usages.app.feature.widget.MultiAccountWidget
 import com.usages.app.feature.widget.SingleAccountWidget
 import com.usages.app.provider.antigravity.ActiveAntigravityOAuthSession
@@ -30,10 +35,26 @@ sealed interface AntigravityOAuthUiState {
     data class Error(val message: String, val authUrl: String? = null) : AntigravityOAuthUiState
 }
 
+sealed interface AppUpdateUiState {
+    data object Idle : AppUpdateUiState
+    data object Checking : AppUpdateUiState
+    data class UpToDate(val currentVersion: String) : AppUpdateUiState
+    data class UpdateAvailable(val result: AppUpdateCheckResult) : AppUpdateUiState
+    data class Error(val message: String) : AppUpdateUiState
+}
+
+sealed interface BackupUiState {
+    data object Idle : BackupUiState
+    data class Working(val message: String) : BackupUiState
+    data class PreviewReady(val preview: BackupPreview) : BackupUiState
+    data class ResultMessage(val message: String, val isError: Boolean = false) : BackupUiState
+}
+
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val app = application as UsagesApplication
     private val repository = app.repository
+    private val backupManager = app.backupManager
 
     val accounts: StateFlow<List<AccountWithQuota>> = repository.accountsWithQuotaFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
@@ -59,11 +80,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _antigravityOAuthState = MutableStateFlow<AntigravityOAuthUiState>(AntigravityOAuthUiState.Idle)
     val antigravityOAuthState: StateFlow<AntigravityOAuthUiState> = _antigravityOAuthState.asStateFlow()
 
+    private val _updateState = MutableStateFlow<AppUpdateUiState>(AppUpdateUiState.Idle)
+    val updateState: StateFlow<AppUpdateUiState> = _updateState.asStateFlow()
+
+    private val _backupState = MutableStateFlow<BackupUiState>(BackupUiState.Idle)
+    val backupState: StateFlow<BackupUiState> = _backupState.asStateFlow()
+
     private var activeOAuthSession: ActiveAntigravityOAuthSession? = null
     private var oauthWaitJob: Job? = null
     private var batchTestJob: Job? = null
 
     val isLibboxAvailable: Boolean = app.proxyEngine.isLibboxAvailable()
+
+    fun observeAccountHistory(accountId: String): Flow<List<QuotaHistoryPoint>> =
+        repository.observeAccountHistory(accountId, days = 7)
 
     fun refreshAll(force: Boolean = true) {
         viewModelScope.launch {
@@ -132,6 +162,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } finally {
                 _isRefreshing.value = false
             }
+        }
+    }
+
+    fun reorderAccounts(orderedAccountIds: List<String>) {
+        viewModelScope.launch {
+            repository.reorderAccounts(orderedAccountIds)
+            updateWidgets()
         }
     }
 
@@ -319,6 +356,122 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             QuotaSyncWorker.schedulePeriodic(app, newSettings.refreshIntervalMinutes)
         }
     }
+
+    // region App Update Check
+
+    fun checkForAppUpdate() {
+        if (_updateState.value is AppUpdateUiState.Checking) return
+        viewModelScope.launch {
+            _updateState.value = AppUpdateUiState.Checking
+            val res = repository.checkForAppUpdate()
+            _updateState.value = res.fold(
+                onSuccess = { check ->
+                    if (check.hasUpdate) {
+                        AppUpdateUiState.UpdateAvailable(check)
+                    } else {
+                        AppUpdateUiState.UpToDate(check.currentVersion)
+                    }
+                },
+                onFailure = { err ->
+                    AppUpdateUiState.Error(err.message ?: "检查更新失败，请检查网络或代理节点")
+                }
+            )
+        }
+    }
+
+    fun dismissUpdateState() {
+        _updateState.value = AppUpdateUiState.Idle
+    }
+
+    // endregion
+
+    // region Encrypted Backup & Restore
+
+    fun exportBackupToUri(uri: Uri, passphrase: String) {
+        viewModelScope.launch {
+            _backupState.value = BackupUiState.Working("正在加密并导出备份...")
+            val result = backupManager.exportEncryptedBackup(passphrase)
+            result.fold(
+                onSuccess = { encryptedBytes ->
+                    val writeRes = withContext(Dispatchers.IO) {
+                        runCatching {
+                            app.contentResolver.openOutputStream(uri)?.use { out ->
+                                out.write(encryptedBytes)
+                                out.flush()
+                            } ?: error("无法打开目标文件进行写入")
+                        }
+                    }
+                    _backupState.value = writeRes.fold(
+                        onSuccess = {
+                            BackupUiState.ResultMessage("加密备份导出成功（${encryptedBytes.size / 1024 + 1} KB）")
+                        },
+                        onFailure = { err ->
+                            BackupUiState.ResultMessage("写入备份文件失败: ${err.message}", isError = true)
+                        }
+                    )
+                },
+                onFailure = { err ->
+                    _backupState.value = BackupUiState.ResultMessage(
+                        err.message ?: "生成加密备份失败",
+                        isError = true
+                    )
+                }
+            )
+        }
+    }
+
+    fun inspectBackupFromUri(uri: Uri, passphrase: String) {
+        viewModelScope.launch {
+            _backupState.value = BackupUiState.Working("正在解密校验备份文件...")
+            val bytesRes = withContext(Dispatchers.IO) {
+                runCatching {
+                    app.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                        ?: error("无法读取所选备份文件")
+                }
+            }
+            val rawBytes = bytesRes.getOrElse { err ->
+                _backupState.value = BackupUiState.ResultMessage("读取文件失败: ${err.message}", isError = true)
+                return@launch
+            }
+            val inspectRes = backupManager.inspectBackup(rawBytes, passphrase)
+            _backupState.value = inspectRes.fold(
+                onSuccess = { preview -> BackupUiState.PreviewReady(preview) },
+                onFailure = { err ->
+                    BackupUiState.ResultMessage(err.message ?: "备份解密失败", isError = true)
+                }
+            )
+        }
+    }
+
+    fun confirmRestoreBackup(preview: BackupPreview, mode: RestoreMode) {
+        viewModelScope.launch {
+            _backupState.value = BackupUiState.Working("正在恢复账号、节点与设置...")
+            val res = backupManager.restoreBackup(preview.payload, mode)
+            res.fold(
+                onSuccess = { summary ->
+                    val currentSettings = repository.settingsFlow.first()
+                    QuotaSyncWorker.schedulePeriodic(app, currentSettings.refreshIntervalMinutes)
+                    updateWidgets()
+                    val modeText = if (mode == RestoreMode.REPLACE) "覆盖恢复" else "合并恢复"
+                    _backupState.value = BackupUiState.ResultMessage(
+                        "${modeText}完成：${summary.accountsRestored} 个账号、${summary.nodesRestored} 个节点、${summary.subscriptionsRestored} 个订阅"
+                    )
+                },
+                onFailure = { err ->
+                    _backupState.value = BackupUiState.ResultMessage(
+                        "恢复失败: ${err.message}",
+                        isError = true
+                    )
+                }
+            )
+        }
+    }
+
+    fun resetBackupState() {
+        _backupState.value = BackupUiState.Idle
+    }
+
+    // endregion
 
     private suspend fun updateWidgets() {
         runCatching {

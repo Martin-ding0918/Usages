@@ -3,39 +3,52 @@ package com.usages.app.feature.dashboard
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ShowChart
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.SwapVert
+import androidx.compose.material.icons.filled.VerticalAlignTop
 import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.usages.app.AntigravityOAuthUiState
 import com.usages.app.core.database.AccountWithQuota
 import com.usages.app.core.model.*
 import com.usages.app.core.util.QuotaFormatters
+import com.usages.app.core.util.QuotaTrendAnalyzer
+import com.usages.app.ui.theme.UsagesColors
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -45,10 +58,12 @@ fun DashboardScreen(
     nodes: List<ProxyNode>,
     isRefreshing: Boolean,
     antigravityOAuthState: AntigravityOAuthUiState,
+    observeAccountHistory: (String) -> Flow<List<QuotaHistoryPoint>>,
     onRefreshAll: () -> Unit,
     onRefreshAccount: (String) -> Unit,
     onAddAccount: (ProviderType, String, String, RoutePolicy, String?) -> Unit,
     onUpdateAccount: (String, String, RoutePolicy, String?, String?) -> Unit,
+    onReorderAccounts: (List<String>) -> Unit,
     onDeleteAccount: (String) -> Unit,
     onStartAntigravityWebLogin: (RoutePolicy, (String) -> Unit) -> Unit,
     onSubmitAntigravityManualCallback: (String, RoutePolicy) -> Unit,
@@ -57,8 +72,17 @@ fun DashboardScreen(
     var showAddDialog by remember { mutableStateOf(false) }
     var editingAccount by remember { mutableStateOf<AccountConfig?>(null) }
     var pendingDeleteAccount by remember { mutableStateOf<AccountConfig?>(null) }
+    var trendAccountId by remember { mutableStateOf<String?>(null) }
+    var isReorderMode by remember { mutableStateOf(false) }
+    var reorderDraft by remember { mutableStateOf<List<AccountWithQuota>>(emptyList()) }
 
-    // Live ticker so countdowns and "updated X min ago" stay fresh without manual refresh
+    // Exit reorder mode automatically if account count drops below 2
+    LaunchedEffect(accounts.size) {
+        if (accounts.size < 2 && isReorderMode) {
+            isReorderMode = false
+        }
+    }
+
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(Unit) {
         while (true) {
@@ -71,15 +95,47 @@ fun DashboardScreen(
     }
 
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
-                title = { Text("订阅额度", fontWeight = FontWeight.Bold) },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.surface,
+                    titleContentColor = MaterialTheme.colorScheme.onSurface,
+                    actionIconContentColor = MaterialTheme.colorScheme.onSurface
+                ),
+                title = {
+                    Text(
+                        text = if (isReorderMode) "调整账号顺序" else "订阅额度",
+                        fontWeight = FontWeight.Bold
+                    )
+                },
                 actions = {
-                    IconButton(onClick = onRefreshAll, enabled = !isRefreshing) {
-                        Icon(Icons.Default.Refresh, contentDescription = "全部刷新")
-                    }
-                    IconButton(onClick = { showAddDialog = true }) {
-                        Icon(Icons.Default.Add, contentDescription = "添加账号")
+                    if (isReorderMode) {
+                        TextButton(
+                            onClick = {
+                                onReorderAccounts(reorderDraft.map { it.account.accountId })
+                                isReorderMode = false
+                            }
+                        ) {
+                            Text("完成排序", fontWeight = FontWeight.SemiBold)
+                        }
+                    } else {
+                        if (accounts.size >= 2) {
+                            IconButton(
+                                onClick = {
+                                    reorderDraft = accounts
+                                    isReorderMode = true
+                                }
+                            ) {
+                                Icon(Icons.Default.SwapVert, contentDescription = "排序")
+                            }
+                        }
+                        IconButton(onClick = onRefreshAll, enabled = !isRefreshing) {
+                            Icon(Icons.Default.Refresh, contentDescription = "全部刷新")
+                        }
+                        IconButton(onClick = { showAddDialog = true }) {
+                            Icon(Icons.Default.Add, contentDescription = "添加账号")
+                        }
                     }
                 }
             )
@@ -114,6 +170,55 @@ fun DashboardScreen(
                         }
                     }
                 }
+            } else if (isReorderMode) {
+                Surface(
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "点击右侧按钮可置顶或上下移动账号，完成后首页与聚合小组件顺序将同步生效。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+                    )
+                }
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    itemsIndexed(reorderDraft, key = { _, item -> item.account.accountId }) { index, item ->
+                        ReorderAccountCard(
+                            item = item,
+                            index = index,
+                            total = reorderDraft.size,
+                            onMoveTop = {
+                                if (index > 0) {
+                                    val mutable = reorderDraft.toMutableList()
+                                    val moved = mutable.removeAt(index)
+                                    mutable.add(0, moved)
+                                    reorderDraft = mutable
+                                }
+                            },
+                            onMoveUp = {
+                                if (index > 0) {
+                                    val mutable = reorderDraft.toMutableList()
+                                    val moved = mutable.removeAt(index)
+                                    mutable.add(index - 1, moved)
+                                    reorderDraft = mutable
+                                }
+                            },
+                            onMoveDown = {
+                                if (index < reorderDraft.lastIndex) {
+                                    val mutable = reorderDraft.toMutableList()
+                                    val moved = mutable.removeAt(index)
+                                    mutable.add(index + 1, moved)
+                                    reorderDraft = mutable
+                                }
+                            }
+                        )
+                    }
+                }
             } else {
                 PullToRefreshBox(
                     isRefreshing = isRefreshing,
@@ -129,6 +234,7 @@ fun DashboardScreen(
                             AccountQuotaCard(
                                 item = item,
                                 nowMs = nowMs,
+                                onShowTrend = { trendAccountId = item.account.accountId },
                                 onRefresh = { onRefreshAccount(item.account.accountId) },
                                 onEdit = { editingAccount = item.account },
                                 onDelete = { pendingDeleteAccount = item.account }
@@ -137,6 +243,21 @@ fun DashboardScreen(
                     }
                 }
             }
+        }
+    }
+
+    trendAccountId?.let { targetId ->
+        val activeItem = accounts.firstOrNull { it.account.accountId == targetId }
+        if (activeItem != null) {
+            val historyFlow = remember(targetId) { observeAccountHistory(targetId) }
+            val historyPoints by historyFlow.collectAsStateWithLifecycle(initialValue = emptyList())
+            QuotaTrendSheet(
+                item = activeItem,
+                historyPoints = historyPoints,
+                onDismiss = { trendAccountId = null }
+            )
+        } else {
+            trendAccountId = null
         }
     }
 
@@ -183,7 +304,7 @@ fun DashboardScreen(
             onDismissRequest = { pendingDeleteAccount = null },
             title = { Text("删除订阅账号") },
             text = {
-                Text("确定删除「${target.label}」吗？本地加密凭证与已预约的重置提醒将一并清除。")
+                Text("确定删除「${target.label}」吗？本地加密凭证、历史曲线与已预约的重置提醒将一并清除。")
             },
             confirmButton = {
                 Button(
@@ -208,14 +329,81 @@ fun DashboardScreen(
 }
 
 @Composable
+private fun ReorderAccountCard(
+    item: AccountWithQuota,
+    index: Int,
+    total: Int,
+    onMoveTop: () -> Unit,
+    onMoveUp: () -> Unit,
+    onMoveDown: () -> Unit
+) {
+    Card(
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Surface(
+                color = MaterialTheme.colorScheme.primaryContainer,
+                shape = RoundedCornerShape(8.dp)
+            ) {
+                Text(
+                    text = "${index + 1}",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                )
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = item.account.label,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = item.snapshot?.planName ?: item.account.providerType.displayName,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+            IconButton(onClick = onMoveTop, enabled = index > 0, modifier = Modifier.size(36.dp)) {
+                Icon(Icons.Default.VerticalAlignTop, contentDescription = "置顶", modifier = Modifier.size(20.dp))
+            }
+            IconButton(onClick = onMoveUp, enabled = index > 0, modifier = Modifier.size(36.dp)) {
+                Icon(Icons.Default.KeyboardArrowUp, contentDescription = "上移", modifier = Modifier.size(22.dp))
+            }
+            IconButton(onClick = onMoveDown, enabled = index < total - 1, modifier = Modifier.size(36.dp)) {
+                Icon(Icons.Default.KeyboardArrowDown, contentDescription = "下移", modifier = Modifier.size(22.dp))
+            }
+        }
+    }
+}
+
+@Composable
 private fun AccountQuotaCard(
     item: AccountWithQuota,
     nowMs: Long,
+    onShowTrend: () -> Unit,
     onRefresh: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit
 ) {
-    ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+    Card(
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier.fillMaxWidth()
+    ) {
         Column(modifier = Modifier.padding(16.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -229,70 +417,102 @@ private fun AccountQuotaCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    Spacer(Modifier.height(2.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(
-                            text = item.snapshot?.planName ?: item.account.providerType.displayName,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.primary
-                        )
+                    Spacer(Modifier.height(4.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
+                            shape = RoundedCornerShape(6.dp)
+                        ) {
+                            Text(
+                                text = item.snapshot?.planName ?: item.account.providerType.displayName,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                maxLines = 1
+                            )
+                        }
                         val routeBadge = when (item.account.routePolicy) {
                             is RoutePolicy.Direct -> "直连"
                             else -> "节点: ${item.resolvedNodeName ?: "默认"}"
                         }
                         Text(
                             text = routeBadge,
-                            style = MaterialTheme.typography.labelMedium,
+                            style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
-                IconButton(onClick = onRefresh) {
-                    Icon(Icons.Default.Refresh, contentDescription = "刷新")
+                IconButton(onClick = onShowTrend, modifier = Modifier.size(36.dp)) {
+                    Icon(
+                        Icons.AutoMirrored.Filled.ShowChart,
+                        contentDescription = "历史趋势",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(20.dp)
+                    )
                 }
-                IconButton(onClick = onEdit) {
-                    Icon(Icons.Default.Edit, contentDescription = "编辑")
+                IconButton(onClick = onRefresh, modifier = Modifier.size(36.dp)) {
+                    Icon(Icons.Default.Refresh, contentDescription = "刷新", modifier = Modifier.size(20.dp))
                 }
-                IconButton(onClick = onDelete) {
-                    Icon(Icons.Default.Delete, contentDescription = "删除")
+                IconButton(onClick = onEdit, modifier = Modifier.size(36.dp)) {
+                    Icon(Icons.Default.Edit, contentDescription = "编辑", modifier = Modifier.size(19.dp))
+                }
+                IconButton(onClick = onDelete, modifier = Modifier.size(36.dp)) {
+                    Icon(Icons.Default.Delete, contentDescription = "删除", modifier = Modifier.size(19.dp))
                 }
             }
 
             if (item.lastError != null) {
                 Spacer(Modifier.height(8.dp))
-                Text(
-                    text = item.lastError,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error
-                )
-                TextButton(
-                    onClick = onEdit,
-                    contentPadding = PaddingValues(horizontal = 0.dp, vertical = 2.dp)
+                Surface(
+                    color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text("编辑路由或重新授权", style = MaterialTheme.typography.labelMedium)
+                    Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                        Text(
+                            text = item.lastError,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                        TextButton(
+                            onClick = onEdit,
+                            contentPadding = PaddingValues(horizontal = 0.dp, vertical = 0.dp)
+                        ) {
+                            Text("编辑路由或重新授权", style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
                 }
             }
 
             val snapshot = item.snapshot
             if (snapshot != null) {
-                Spacer(Modifier.height(12.dp))
-                snapshot.windows.forEach { window ->
-                    QuotaWindowBar(window = window, nowMs = nowMs)
-                    Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(14.dp))
+                snapshot.windows.forEachIndexed { idx, window ->
+                    QuotaWindowBar(
+                        window = window,
+                        trendMetrics = item.trendMetrics[window.label],
+                        nowMs = nowMs
+                    )
+                    if (idx < snapshot.windows.lastIndex) {
+                        Spacer(Modifier.height(10.dp))
+                    }
                 }
 
                 if (snapshot.credits != null) {
+                    Spacer(Modifier.height(10.dp))
                     Text(
                         text = "余额: ${String.format(Locale.US, "%.2f", snapshot.credits.remainingAmount)} ${snapshot.credits.currency}",
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.Medium
                     )
-                    Spacer(Modifier.height(6.dp))
                 }
             } else if (item.lastError == null) {
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(10.dp))
                 Text(
                     text = "点击右上角刷新按钮获取最新额度",
                     style = MaterialTheme.typography.bodySmall,
@@ -301,7 +521,7 @@ private fun AccountQuotaCard(
             }
 
             item.updatedAtEpochMs?.let { ts ->
-                Spacer(Modifier.height(6.dp))
+                Spacer(Modifier.height(10.dp))
                 Text(
                     text = "更新于 ${QuotaFormatters.formatRelativeAgo(ts, nowMs = nowMs)}",
                     style = MaterialTheme.typography.labelSmall,
@@ -313,9 +533,17 @@ private fun AccountQuotaCard(
 }
 
 @Composable
-private fun QuotaWindowBar(window: QuotaWindow, nowMs: Long) {
+private fun QuotaWindowBar(
+    window: QuotaWindow,
+    trendMetrics: WindowTrendMetrics?,
+    nowMs: Long
+) {
     val remaining = (100f - window.usedPercent).coerceIn(0f, 100f)
-    val barColor = remainingColor(remaining)
+    val barColor = quotaAccentColor(remaining)
+    val burnSummary = trendMetrics?.let {
+        QuotaTrendAnalyzer.formatBurnRateSummary(it, window.resetAtEpochMs, nowMs = nowMs)
+    }
+
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -324,6 +552,7 @@ private fun QuotaWindowBar(window: QuotaWindow, nowMs: Long) {
             Text(
                 text = window.label,
                 style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurface,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
@@ -335,16 +564,36 @@ private fun QuotaWindowBar(window: QuotaWindow, nowMs: Long) {
             Text(
                 text = "剩 ${remaining.toInt()}%$resetText",
                 style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
                 color = barColor,
                 maxLines = 1
             )
         }
-        Spacer(Modifier.height(4.dp))
+        Spacer(Modifier.height(6.dp))
         LinearProgressIndicator(
             progress = { remaining / 100f },
-            modifier = Modifier.fillMaxWidth().height(7.dp),
-            color = barColor
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(8.dp)
+                .clip(RoundedCornerShape(4.dp)),
+            color = barColor,
+            trackColor = UsagesColors.TrackDark,
+            strokeCap = StrokeCap.Round
         )
+        if (!burnSummary.isNullOrBlank()) {
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = burnSummary,
+                style = MaterialTheme.typography.labelSmall,
+                color = if (trendMetrics.willDepleteBeforeReset) {
+                    UsagesColors.WarningAmber
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
     }
 }
 
@@ -903,7 +1152,7 @@ private fun AntigravityWebLoginSection(
                     Text(
                         text = "✓ 已成功获取 Google 授权凭证$who，直接点击下方保存即可刷新额度。",
                         style = MaterialTheme.typography.bodySmall,
-                        color = Color(0xFF10B981)
+                        color = UsagesColors.HealthyGreen
                     )
                 }
                 is AntigravityOAuthUiState.Error -> {
@@ -934,10 +1183,4 @@ private fun AntigravityWebLoginSection(
             }
         }
     }
-}
-
-private fun remainingColor(remainingPercent: Float): Color = when {
-    remainingPercent >= 50f -> Color(0xFF10B981)
-    remainingPercent >= 20f -> Color(0xFFF59E0B)
-    else -> Color(0xFFEF4444)
 }

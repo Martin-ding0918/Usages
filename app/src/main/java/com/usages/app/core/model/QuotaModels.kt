@@ -44,7 +44,8 @@ data class AccountConfig(
     val routePolicy: RoutePolicy,
     val credentialKey: String,
     val customEndpoint: String? = null,
-    val isEnabled: Boolean = true
+    val isEnabled: Boolean = true,
+    val sortOrder: Int = 0
 )
 
 @Serializable
@@ -53,6 +54,26 @@ data class QuotaWindow(
     val usedPercent: Float,
     val usedText: String? = null,
     val resetAtEpochMs: Long? = null
+)
+
+@Serializable
+data class QuotaHistoryPoint(
+    val accountId: String,
+    val windowLabel: String,
+    val usedPercent: Float,
+    val resetAtEpochMs: Long? = null,
+    val recordedAtEpochMs: Long
+) {
+    val remainingPercent: Float
+        get() = (100f - usedPercent).coerceIn(0f, 100f)
+}
+
+data class WindowTrendMetrics(
+    val windowLabel: String,
+    val burnRatePercentPerHour: Float?,
+    val estimatedDepletionEpochMs: Long?,
+    val willDepleteBeforeReset: Boolean,
+    val sampleCount: Int
 )
 
 @Serializable

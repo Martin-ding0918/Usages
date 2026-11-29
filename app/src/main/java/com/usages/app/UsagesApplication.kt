@@ -1,6 +1,7 @@
 package com.usages.app
 
 import android.app.Application
+import com.usages.app.core.backup.BackupManager
 import com.usages.app.core.database.UsagesDatabase
 import com.usages.app.core.database.UsagesRepository
 import com.usages.app.core.model.ProviderType
@@ -27,6 +28,9 @@ class UsagesApplication : Application() {
         private set
 
     lateinit var repository: UsagesRepository
+        private set
+
+    lateinit var backupManager: BackupManager
         private set
 
     override fun onCreate() {
@@ -68,6 +72,15 @@ class UsagesApplication : Application() {
                 )
             },
             onAccountDeleted = { accountId ->
+                QuotaAlertManager.cancelAccountAlarms(this, accountId)
+            }
+        )
+
+        backupManager = BackupManager(
+            database = database,
+            credentialStore = credentialStore,
+            repository = repository,
+            onAccountCleared = { accountId ->
                 QuotaAlertManager.cancelAccountAlarms(this, accountId)
             }
         )

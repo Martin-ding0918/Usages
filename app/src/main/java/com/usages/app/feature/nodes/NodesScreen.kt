@@ -1,8 +1,10 @@
 package com.usages.app.feature.nodes
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
@@ -53,8 +55,14 @@ fun NodesScreen(
     }
 
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.surface,
+                    titleContentColor = MaterialTheme.colorScheme.onSurface,
+                    actionIconContentColor = MaterialTheme.colorScheme.onSurface
+                ),
                 title = { Text("节点与订阅", fontWeight = FontWeight.Bold) },
                 actions = {
                     if (nodes.isNotEmpty()) {
@@ -81,9 +89,9 @@ fun NodesScreen(
 
             Surface(
                 color = if (libboxAvailable) {
-                    MaterialTheme.colorScheme.secondaryContainer
+                    MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f)
                 } else {
-                    MaterialTheme.colorScheme.tertiaryContainer
+                    MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.7f)
                 },
                 modifier = Modifier.fillMaxWidth()
             ) {
@@ -94,6 +102,11 @@ fun NodesScreen(
                         "未内置 sing-box 内核：当前原生支持 SOCKS5 / HTTP 节点；通过 GitHub Actions 编译将自动内置 sing-box 解锁 VLESS / VMess / Trojan / SS / Hysteria2"
                     },
                     style = MaterialTheme.typography.bodySmall,
+                    color = if (libboxAvailable) {
+                        MaterialTheme.colorScheme.onSecondaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.onTertiaryContainer
+                    },
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
                 )
             }
@@ -243,7 +256,12 @@ private fun SubscriptionCard(
     onRefresh: () -> Unit,
     onDelete: () -> Unit
 ) {
-    ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+    Card(
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier.fillMaxWidth()
+    ) {
         Column(modifier = Modifier.padding(14.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -299,7 +317,15 @@ private fun NodeCard(
     onTestLatency: () -> Unit,
     onDelete: () -> Unit
 ) {
-    ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+    Card(
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+        border = BorderStroke(
+            width = if (node.isDefault) 1.5.dp else 1.dp,
+            color = if (node.isDefault) MaterialTheme.colorScheme.primary.copy(alpha = 0.7f) else MaterialTheme.colorScheme.outlineVariant
+        ),
+        modifier = Modifier.fillMaxWidth()
+    ) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(14.dp),
             verticalAlignment = Alignment.CenterVertically

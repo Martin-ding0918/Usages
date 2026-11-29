@@ -2,8 +2,10 @@ package com.usages.app.feature.widget
 
 import android.appwidget.AppWidgetManager
 import android.content.Intent
+import android.graphics.Color
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.clickable
@@ -24,6 +26,7 @@ import androidx.lifecycle.lifecycleScope
 import com.usages.app.MainActivity
 import com.usages.app.UsagesApplication
 import com.usages.app.core.database.AccountWithQuota
+import com.usages.app.ui.theme.UsagesTheme
 import kotlinx.coroutines.launch
 
 class SingleWidgetConfigActivity : ComponentActivity() {
@@ -32,7 +35,10 @@ class SingleWidgetConfigActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT)
+        )
         setResult(RESULT_CANCELED)
 
         appWidgetId = intent?.extras?.getInt(
@@ -49,7 +55,7 @@ class SingleWidgetConfigActivity : ComponentActivity() {
         val currentBoundId = WidgetPrefsStore.getAccountId(this, appWidgetId)
 
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme()) {
+            UsagesTheme {
                 val accounts by app.repository.accountsWithQuotaFlow.collectAsStateWithLifecycle(initialValue = emptyList())
                 WidgetConfigScreen(
                     accounts = accounts,

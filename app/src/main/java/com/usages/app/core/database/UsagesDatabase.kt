@@ -38,7 +38,8 @@ data class AccountEntity(
     val routePolicyJson: String,
     val credentialKey: String,
     val customEndpoint: String?,
-    val isEnabled: Boolean
+    val isEnabled: Boolean,
+    val sortOrder: Int = 0
 )
 
 @Entity(tableName = "quota_snapshots")
@@ -49,6 +50,19 @@ data class QuotaSnapshotEntity(
     val updatedAtEpochMs: Long,
     val lastNotifiedResetEpochMs: Long?,
     val notifiedWindowsJson: String? = null
+)
+
+@Entity(
+    tableName = "quota_history",
+    indices = [Index(value = ["accountId", "windowLabel", "recordedAtEpochMs"])]
+)
+data class QuotaHistoryEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val accountId: String,
+    val windowLabel: String,
+    val usedPercent: Float,
+    val resetAtEpochMs: Long?,
+    val recordedAtEpochMs: Long
 )
 
 @Dao
@@ -79,6 +93,9 @@ interface ProxyNodeDao {
 
     @Query("DELETE FROM proxy_nodes WHERE subscriptionUrl = :url")
     suspend fun deleteBySubscription(url: String)
+
+    @Query("DELETE FROM proxy_nodes")
+    suspend fun deleteAll()
 }
 
 @Dao
@@ -95,17 +112,29 @@ interface SubscriptionDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(subscription: SubscriptionEntity)
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(subscriptions: List<SubscriptionEntity>)
+
     @Query("DELETE FROM subscriptions WHERE url = :url")
     suspend fun deleteByUrl(url: String)
+
+    @Query("DELETE FROM subscriptions")
+    suspend fun deleteAll()
 }
 
 @Dao
 interface AccountDao {
-    @Query("SELECT * FROM accounts WHERE isEnabled = 1 ORDER BY label ASC")
+    @Query("SELECT * FROM accounts WHERE isEnabled = 1 ORDER BY sortOrder ASC, label ASC")
     fun observeEnabled(): Flow<List<AccountEntity>>
 
-    @Query("SELECT * FROM accounts WHERE isEnabled = 1")
+    @Query("SELECT * FROM accounts WHERE isEnabled = 1 ORDER BY sortOrder ASC, label ASC")
     suspend fun getEnabled(): List<AccountEntity>
+
+    @Query("SELECT * FROM accounts ORDER BY sortOrder ASC, label ASC")
+    suspend fun getAll(): List<AccountEntity>
+
+    @Query("SELECT COALESCE(MAX(sortOrder), -1) FROM accounts")
+    suspend fun getMaxSortOrder(): Int
 
     @Query("SELECT * FROM accounts WHERE accountId = :id LIMIT 1")
     suspend fun getById(id: String): AccountEntity?
@@ -113,8 +142,14 @@ interface AccountDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(account: AccountEntity)
 
+    @Query("UPDATE accounts SET sortOrder = :sortOrder WHERE accountId = :accountId")
+    suspend fun updateSortOrder(accountId: String, sortOrder: Int)
+
     @Query("DELETE FROM accounts WHERE accountId = :id")
     suspend fun deleteById(id: String)
+
+    @Query("DELETE FROM accounts")
+    suspend fun deleteAll()
 }
 
 @Dao
@@ -139,6 +174,37 @@ interface QuotaSnapshotDao {
 
     @Query("DELETE FROM quota_snapshots WHERE accountId = :accountId")
     suspend fun deleteByAccountId(accountId: String)
+
+    @Query("DELETE FROM quota_snapshots")
+    suspend fun deleteAll()
+}
+
+@Dao
+interface QuotaHistoryDao {
+    @Query("SELECT * FROM quota_history WHERE recordedAtEpochMs >= :sinceEpochMs ORDER BY recordedAtEpochMs ASC")
+    fun observeSince(sinceEpochMs: Long): Flow<List<QuotaHistoryEntity>>
+
+    @Query(
+        "SELECT * FROM quota_history WHERE accountId = :accountId AND recordedAtEpochMs >= :sinceEpochMs ORDER BY recordedAtEpochMs ASC"
+    )
+    fun observeForAccountSince(accountId: String, sinceEpochMs: Long): Flow<List<QuotaHistoryEntity>>
+
+    @Query(
+        "SELECT * FROM quota_history WHERE accountId = :accountId AND windowLabel = :windowLabel ORDER BY recordedAtEpochMs DESC LIMIT 1"
+    )
+    suspend fun getLatest(accountId: String, windowLabel: String): QuotaHistoryEntity?
+
+    @Insert
+    suspend fun insert(entity: QuotaHistoryEntity)
+
+    @Query("DELETE FROM quota_history WHERE recordedAtEpochMs < :cutoffEpochMs")
+    suspend fun pruneOlderThan(cutoffEpochMs: Long)
+
+    @Query("DELETE FROM quota_history WHERE accountId = :accountId")
+    suspend fun deleteByAccountId(accountId: String)
+
+    @Query("DELETE FROM quota_history")
+    suspend fun deleteAll()
 }
 
 @Database(
@@ -146,9 +212,10 @@ interface QuotaSnapshotDao {
         ProxyNodeEntity::class,
         SubscriptionEntity::class,
         AccountEntity::class,
-        QuotaSnapshotEntity::class
+        QuotaSnapshotEntity::class,
+        QuotaHistoryEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class UsagesDatabase : RoomDatabase() {
@@ -156,6 +223,7 @@ abstract class UsagesDatabase : RoomDatabase() {
     abstract fun subscriptionDao(): SubscriptionDao
     abstract fun accountDao(): AccountDao
     abstract fun quotaSnapshotDao(): QuotaSnapshotDao
+    abstract fun quotaHistoryDao(): QuotaHistoryDao
 
     companion object {
         val MIGRATION_1_2 = object : Migration(1, 2) {
@@ -188,13 +256,37 @@ abstract class UsagesDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `accounts` ADD COLUMN `sortOrder` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `quota_history` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `accountId` TEXT NOT NULL,
+                        `windowLabel` TEXT NOT NULL,
+                        `usedPercent` REAL NOT NULL,
+                        `resetAtEpochMs` INTEGER,
+                        `recordedAtEpochMs` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE INDEX IF NOT EXISTS `index_quota_history_accountId_windowLabel_recordedAtEpochMs`
+                    ON `quota_history` (`accountId`, `windowLabel`, `recordedAtEpochMs`)
+                    """.trimIndent()
+                )
+            }
+        }
+
         fun create(context: Context): UsagesDatabase =
             Room.databaseBuilder(
                 context.applicationContext,
                 UsagesDatabase::class.java,
                 "usages.db"
             )
-                .addMigrations(MIGRATION_1_2)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                 .build()
     }
 }
