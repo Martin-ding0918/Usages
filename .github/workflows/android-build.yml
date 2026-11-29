@@ -189,30 +189,59 @@ jobs:
             mv "$OUT.cut" "$OUT"
           fi
 
+          # 文本版（日志/备用）与 HTML 版（实际发送）。
+          # Telegram HTML 模式只要求转义 & < >；CHANGELOG 里的 ** ` ( ) 都是安全的。
+          # 同时把 Markdown 的 **粗体** 转成 <b>，让它真的显示为粗体而不是字面星号。
           {
             echo "text<<TGEOF"
             cat "$OUT"
             echo "TGEOF"
           } >> "$GITHUB_OUTPUT"
 
+          {
+            echo "html<<THEOF"
+            sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' "$OUT" \
+              | sed -E 's/\*\*([^*]+)\*\*/<b>\1<\/b>/g' \
+              | sed -E 's/`([^`]+)`/<code>\1<\/code>/g' \
+              | sed -E 's/^#{1,6}[[:space:]]+(.*)$/<b>\1<\/b>/'
+            echo "THEOF"
+          } >> "$GITHUB_OUTPUT"
+
           echo "== summary =="
           cat "$OUT"
 
-      - name: Send APK to Telegram
+      # 拆成两步：drone-telegram 的 document 分支只发文件、不读 message
+      # （源码里 NewDocument 从不设置 Caption），所以说明必须单独用文本消息发。
+      # 文本路径才设置 ParseMode，格式才会真正生效。
+      # 用 HTML 而非 Markdown：CHANGELOG 里大量 ** 、` 、( ) 在 legacy Markdown
+      # 下会因不成对而 400 失败；HTML 模式下这些字符是普通文本，只有 & < > 需要转义。
+      - name: Send build summary to Telegram
+        if: github.event_name != 'pull_request' && steps.tgcheck.outputs.enabled == 'true' && steps.tgapk.outputs.usable == 'true'
+        uses: appleboy/telegram-action@v1.1.2
+        with:
+          to: ${{ secrets.TELEGRAM_TO }}
+          token: ${{ secrets.TELEGRAM_TOKEN }}
+          format: HTML
+          disable_web_page_preview: true
+          message: |
+            <b>Usages v${{ steps.changelog.outputs.version }} 构建完成</b>
+
+            <code>${{ steps.tgapk.outputs.name }}</code>
+            大小 ${{ steps.tgapk.outputs.size }}
+            SHA-256 <code>${{ steps.tgapk.outputs.sha256 }}</code>
+
+            <b>更新内容</b>
+            ${{ steps.changelog.outputs.html }}
+
+      - name: Send APK file to Telegram
         if: github.event_name != 'pull_request' && steps.tgcheck.outputs.enabled == 'true' && steps.tgapk.outputs.usable == 'true'
         uses: appleboy/telegram-action@v1.1.2
         with:
           to: ${{ secrets.TELEGRAM_TO }}
           token: ${{ secrets.TELEGRAM_TOKEN }}
           document: ${{ steps.tgapk.outputs.path }}
-          message: |
-            Usages v${{ steps.changelog.outputs.version }} 构建完成
-            ${{ steps.tgapk.outputs.name }}
-            大小 ${{ steps.tgapk.outputs.size }}
-            SHA-256 ${{ steps.tgapk.outputs.sha256 }}
 
-            更新内容：
-            ${{ steps.changelog.outputs.text }}
+      - name: Publish GitHub Release on Version Tag
 
       - name: Publish GitHub Release on Version Tag
         if: startsWith(github.ref, 'refs/tags/v')
