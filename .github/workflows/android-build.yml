@@ -132,8 +132,9 @@ jobs:
           echo "sha256=$SHA" >> "$GITHUB_OUTPUT"
           echo "size=$SIZE" >> "$GITHUB_OUTPUT"
 
-      # 更新摘要：优先 CHANGELOG.md 当前版本段落（若日后新增），否则回退到
-      # 「上一个 tag 到 HEAD」的提交标题，过滤 ci/docs/chore/test 噪声。
+      # 更新摘要：与 Release 说明共用同一份 CHANGELOG.md 提取逻辑（见下方
+      # Publish 步骤的 python3 片段），保证推给 Telegram 的内容与 Release 页面
+      # 一致。提取不到时回退到「上一个 tag 到 HEAD」的提交标题。
       - name: Build changelog summary
         if: github.event_name != 'pull_request' && steps.tgcheck.outputs.enabled == 'true' && steps.tgapk.outputs.usable == 'true'
         id: changelog
@@ -144,20 +145,24 @@ jobs:
           VER=$(grep -m1 'versionName =' app/build.gradle.kts | sed -E 's/.*"([^"]+)".*/\1/')
           echo "version=$VER" >> "$GITHUB_OUTPUT"
 
-          if [ -f CHANGELOG.md ]; then
-            awk -v ver="$VER" '
-              $0 ~ "^## \\[" ver "\\]" { inside=1; next }
-              inside && /^## / { exit }
-              inside { print }
-            ' CHANGELOG.md | sed '/^[[:space:]]*$/d' > "$OUT.raw"
-            if [ -s "$OUT.raw" ]; then
-              echo "source=changelog" >> "$GITHUB_OUTPUT"
-              cp "$OUT.raw" "$OUT"
-            fi
-            rm -f "$OUT.raw"
-          fi
+          python3 - "$VER" > "$OUT" <<'PY'
+          import re, sys
+          ver = sys.argv[1]
+          try:
+              text = open("CHANGELOG.md", encoding="utf-8").read()
+          except FileNotFoundError:
+              sys.exit(0)
+          pattern = re.compile(rf"^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)", re.M | re.S)
+          m = pattern.search(text)
+          if m:
+              body = m.group(1).strip()
+              body = re.sub(r"\n+---\s*$", "", body).strip()
+              print(body)
+          PY
 
-          if [ ! -s "$OUT" ]; then
+          if [ -s "$OUT" ]; then
+            echo "source=changelog" >> "$GITHUB_OUTPUT"
+          else
             PREV=$(git tag --sort=-v:refname | grep -v "^${GITHUB_REF_NAME}$" | head -1)
             if [ -n "$PREV" ]; then
               git log "$PREV"..HEAD --no-merges --pretty='- %s' \
