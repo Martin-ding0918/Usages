@@ -1,27 +1,27 @@
 # Usages — AI 订阅额度监控（Android）
 
-面向中国用户的 AI 订阅额度余量监控 App，支持 **Kimi Code**、**OpenCode（Go / Zen）** 与 **Antigravity（反重力）**。
+面向中国用户的 AI 订阅额度余量监控 App，支持 **Kimi Code**（5 小时 / 周限额）、**OpenCode（Go / Zen）** 与 **Antigravity（反重力，支持 Google 网页 OAuth 登录）**。
 
 ## 核心特性
 
 - **进程内按需代理（无需开启全局 VPN）**：
   - 不使用系统 `VpnService`，不会顶掉手机上已有的代理软件。
-  - 支持用户导入自己的独享节点（`vless://`、`vmess://`、`trojan://`、`ss://`、`hysteria2://`、`socks5://`、`http://`）或 Base64 订阅链接。
-  - 支持按平台分流：**Kimi Code 默认直连**，**OpenCode / Antigravity 默认走用户节点**（且支持单账号绑定独享节点）。
+  - GitHub Actions 自动内置 `sing-box` v1.14.6 Android 内核，开箱支持 `VLESS`（含 Reality/uTLS）、`VMess`、`Trojan`、`Shadowsocks`、`Hysteria2`、`SOCKS5`、`HTTP`。
+  - 支持导入节点 URI、Base64 订阅、Clash/Mihomo YAML 与 sing-box JSON 订阅，保存订阅后可一键刷新与批量测速。
+  - 支持按平台/账号分流：**Kimi Code 默认直连**，**OpenCode / Antigravity 默认走用户节点**（支持绑定任意独享节点，默认节点故障时可自动切换备用节点）。
   - 前台空闲 15 秒自动停止代理内核；后台 `WorkManager` 刷新完成后立即释放，极低耗电。
 - **本地硬件级加密**：
   - 所有 API Key / Coding Plan Key / OAuth Refresh Token 均通过 **Android Keystore + Google Tink AEAD** 加密存储在本地，关闭系统云备份。
 - **桌面小组件与本地提醒**：
-  - 提供 Jetpack Glance **2×2 单账号卡** 与 **4×2 多平台聚合卡**。
-  - 支持低余量预警（每周期去重不轰炸）与额度重置回血提醒。
+  - 提供 Jetpack Glance **2×2 单账号卡**（支持添加/长按自选绑定任意账号，展示 5 小时与周限额双窗口及统一倒计时）与 **4×2 多平台滚动聚合卡**。
+  - 支持 Android 13+ 运行时通知权限申请、按窗口独立去重的低余量预警与额度重置回血提醒。
 
-## 启用 sing-box 完整协议支持（`libbox.aar`）
+## 自动编译与正式版签名发布（GitHub Actions）
 
-默认构建已原生支持直连与 `SOCKS5` / `HTTP` 代理节点。如需启用 `VLESS` / `VMess` / `Trojan` / `Shadowsocks` / `Hysteria2`：
-
-1. 将编译好的 sing-box `libbox.aar` 放入 `app/libs/libbox.aar`。
-2. 重新编译或推送代码，GitHub Actions 会自动将 `libbox.aar` 打入 APK。
-
-## 自动编译（GitHub Actions）
-
-每次推送到 `main` 分支，`.github/workflows/android-build.yml` 会自动执行单元测试并编译 `Debug` 与 `Release` APK，可在仓库的 **Actions → Artifacts** 中直接下载安装。
+- 推送到 `main` 分支会自动执行单元测试、`lintVitalRelease`，并内置 `sing-box` 编译 `Debug` 与 `Release` APK（在 **Actions → Artifacts** 下载）。
+- 推送 `v*` 版本标签（例如 `git tag v1.1.0 && git push origin v1.1.0`）会自动创建 GitHub Release 并附带 APK。
+- 如需构建**已签名的正式版 Release APK**，在仓库 **Settings → Secrets and variables → Actions** 中配置以下 4 个 Secrets（未配置时自动降级为未签名 Release）：
+  - `RELEASE_KEYSTORE_BASE64`：`.jks` 签名证书的 Base64 字符串（`base64 -w 0 release.jks`）
+  - `RELEASE_KEYSTORE_PASSWORD`：Keystore 密码
+  - `RELEASE_KEY_ALIAS`：Key 别名
+  - `RELEASE_KEY_PASSWORD`：Key 密码

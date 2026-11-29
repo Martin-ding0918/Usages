@@ -1,6 +1,7 @@
 package com.usages.app.core.database
 
 import android.content.Context
+import android.net.Uri
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.*
 import androidx.datastore.preferences.preferencesDataStore
@@ -18,10 +19,14 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 
 private val Context.settingsDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "usages_settings"
@@ -42,10 +47,12 @@ class UsagesRepository(
     private val proxyEngine: ProxyEngine,
     private val httpClientFactory: HttpClientFactory,
     private val providers: Map<ProviderType, QuotaProvider>,
-    private val onSnapshotUpdated: suspend (AccountConfig, ProviderQuotaSnapshot, Long?) -> Unit = { _, _, _ -> }
+    private val onSnapshotUpdated: suspend (AccountConfig, ProviderQuotaSnapshot, Map<String, Long>) -> Unit = { _, _, _ -> },
+    private val onAccountDeleted: (String) -> Unit = {}
 ) {
     private val json = Json { ignoreUnknownKeys = true }
     private val nodeDao = database.proxyNodeDao()
+    private val subscriptionDao = database.subscriptionDao()
     private val accountDao = database.accountDao()
     private val snapshotDao = database.quotaSnapshotDao()
 
@@ -53,13 +60,15 @@ class UsagesRepository(
     private val keyAlertThreshold = intPreferencesKey("alert_threshold_pct")
     private val keyEnableLowAlert = booleanPreferencesKey("enable_low_alert")
     private val keyEnableResetReminder = booleanPreferencesKey("enable_reset_reminder")
+    private val keyEnableProxyAutoFailover = booleanPreferencesKey("enable_proxy_auto_failover")
 
     val settingsFlow: Flow<AppSettings> = context.settingsDataStore.data.map { prefs ->
         AppSettings(
             refreshIntervalMinutes = prefs[keyRefreshInterval] ?: 30L,
             lowQuotaAlertThresholdPercent = prefs[keyAlertThreshold] ?: 85,
             enableLowQuotaAlert = prefs[keyEnableLowAlert] ?: true,
-            enableResetReminder = prefs[keyEnableResetReminder] ?: true
+            enableResetReminder = prefs[keyEnableResetReminder] ?: true,
+            enableProxyAutoFailover = prefs[keyEnableProxyAutoFailover] ?: true
         )
     }
 
@@ -69,10 +78,15 @@ class UsagesRepository(
             prefs[keyAlertThreshold] = settings.lowQuotaAlertThresholdPercent
             prefs[keyEnableLowAlert] = settings.enableLowQuotaAlert
             prefs[keyEnableResetReminder] = settings.enableResetReminder
+            prefs[keyEnableProxyAutoFailover] = settings.enableProxyAutoFailover
         }
     }
 
     val nodesFlow: Flow<List<ProxyNode>> = nodeDao.observeAll().map { list ->
+        list.map { it.toDomain() }
+    }
+
+    val subscriptionsFlow: Flow<List<SubscriptionSource>> = subscriptionDao.observeAll().map { list ->
         list.map { it.toDomain() }
     }
 
@@ -112,43 +126,99 @@ class UsagesRepository(
     suspend fun importNodesFromText(rawText: String, subscriptionUrl: String? = null): Int {
         val parsed = NodeUriParser.parseBatch(rawText, subscriptionUrl)
         if (parsed.isEmpty()) return 0
+        val existingDefault = nodeDao.getDefault()
+        val preservedDefaultId = existingDefault?.id
         if (subscriptionUrl != null) {
             nodeDao.deleteBySubscription(subscriptionUrl)
         }
-        val existingDefault = nodeDao.getDefault()
+        val currentDefaultAfterDelete = nodeDao.getDefault()
         val entities = parsed.mapIndexed { index, node ->
-            node.copy(isDefault = existingDefault == null && index == 0).toEntity()
+            val shouldBeDefault = if (currentDefaultAfterDelete == null) {
+                (preservedDefaultId != null && node.id == preservedDefaultId) ||
+                    (index == 0 && parsed.none { it.id == preservedDefaultId })
+            } else {
+                false
+            }
+            node.copy(isDefault = shouldBeDefault).toEntity()
         }
         nodeDao.upsertAll(entities)
         return entities.size
     }
 
-    suspend fun importSubscriptionUrl(url: String, viaDefaultNode: Boolean): Result<Int> =
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val cleanUrl = url.trim()
-                val bodyText = if (viaDefaultNode) {
-                    val node = nodeDao.getDefault()?.toDomain()
-                        ?: throw QuotaException.ProxyUnavailable("请先设置默认节点再通过节点拉取订阅")
-                    proxyEngine.withProxy(node) { endpoint ->
-                        val client = httpClientFactory.create(endpoint)
-                        fetchText(client, cleanUrl)
-                    }
-                } else {
-                    val client = httpClientFactory.create(null)
-                    fetchText(client, cleanUrl)
-                }
-                val trimmedBody = bodyText.trim()
-                if (trimmedBody.startsWith("<!doctype", ignoreCase = true) ||
-                    trimmedBody.startsWith("<html", ignoreCase = true)
-                ) {
-                    error("订阅返回了网页而非节点列表，请确认链接有效或开启「通过当前默认节点拉取」")
-                }
-                val count = importNodesFromText(bodyText, subscriptionUrl = cleanUrl)
-                if (count == 0) error("未在订阅内容中解析到有效节点")
-                count
+    suspend fun importSubscriptionUrl(
+        url: String,
+        viaDefaultNode: Boolean,
+        customName: String? = null
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        val cleanUrl = url.trim()
+        val existing = subscriptionDao.getByUrl(cleanUrl)
+        val displayName = customName?.trim()?.takeIf { it.isNotBlank() }
+            ?: existing?.name?.takeIf { it.isNotBlank() && it != cleanUrl }
+            ?: deriveSubscriptionName(cleanUrl)
+
+        val result = runCatching {
+            val routePolicy = if (viaDefaultNode) RoutePolicy.DefaultNode else RoutePolicy.Direct
+            val bodyText = executeWithRoutePolicy(routePolicy) { client ->
+                fetchText(client, cleanUrl)
+            }.getOrThrow()
+
+            val trimmedBody = bodyText.trim()
+            if (trimmedBody.startsWith("<!doctype", ignoreCase = true) ||
+                trimmedBody.startsWith("<html", ignoreCase = true)
+            ) {
+                error("订阅返回了网页而非节点列表，请确认链接有效或开启「通过当前默认节点拉取」")
             }
+            val count = importNodesFromText(bodyText, subscriptionUrl = cleanUrl)
+            if (count == 0) error("未在订阅内容中解析到有效节点")
+            count
         }
+
+        val now = System.currentTimeMillis()
+        result.fold(
+            onSuccess = { count ->
+                subscriptionDao.upsert(
+                    SubscriptionEntity(
+                        url = cleanUrl,
+                        name = displayName,
+                        viaDefaultNode = viaDefaultNode,
+                        lastUpdatedEpochMs = now,
+                        nodeCount = count,
+                        lastError = null
+                    )
+                )
+            },
+            onFailure = { err ->
+                subscriptionDao.upsert(
+                    SubscriptionEntity(
+                        url = cleanUrl,
+                        name = displayName,
+                        viaDefaultNode = viaDefaultNode,
+                        lastUpdatedEpochMs = existing?.lastUpdatedEpochMs,
+                        nodeCount = existing?.nodeCount ?: 0,
+                        lastError = err.message ?: "订阅拉取失败"
+                    )
+                )
+            }
+        )
+        result
+    }
+
+    suspend fun refreshSubscription(url: String): Result<Int> {
+        val sub = subscriptionDao.getByUrl(url)
+            ?: return Result.failure(IllegalArgumentException("未找到该订阅记录"))
+        return importSubscriptionUrl(
+            url = sub.url,
+            viaDefaultNode = sub.viaDefaultNode,
+            customName = sub.name
+        )
+    }
+
+    suspend fun deleteSubscription(url: String, deleteNodes: Boolean = true) {
+        subscriptionDao.deleteByUrl(url)
+        if (deleteNodes) {
+            nodeDao.deleteBySubscription(url)
+        }
+    }
 
     suspend fun setDefaultNode(nodeId: String) {
         nodeDao.setDefaultNode(nodeId)
@@ -158,26 +228,54 @@ class UsagesRepository(
         nodeDao.deleteById(nodeId)
     }
 
-    suspend fun testNodeLatency(node: ProxyNode, testUrl: String = "https://www.googleapis.com/generate_204"): Result<Int> =
-        withContext(Dispatchers.IO) {
-            runCatching {
-                proxyEngine.withProxy(node) { endpoint ->
-                    val client = httpClientFactory.create(endpoint)
-                    val start = System.currentTimeMillis()
-                    val req = Request.Builder().url(testUrl).head().build()
-                    client.newCall(req).execute().use { resp ->
-                        if (resp.code !in 200..399) {
-                            error("HTTP ${resp.code}")
-                        }
+    suspend fun testNodeLatency(
+        node: ProxyNode,
+        testUrl: String = "https://www.googleapis.com/generate_204"
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        runCatching {
+            proxyEngine.withProxy(node) { endpoint ->
+                val client = httpClientFactory.create(endpoint)
+                val start = System.currentTimeMillis()
+                val req = Request.Builder().url(testUrl).head().build()
+                client.newCall(req).execute().use { resp ->
+                    if (resp.code !in 200..399) {
+                        error("HTTP ${resp.code}")
                     }
-                    val latency = (System.currentTimeMillis() - start).toInt().coerceAtLeast(1)
-                    nodeDao.updateLatency(node.id, latency)
-                    latency
                 }
-            }.onFailure {
-                nodeDao.updateLatency(node.id, null)
+                val latency = (System.currentTimeMillis() - start).toInt().coerceAtLeast(1)
+                nodeDao.updateLatency(node.id, latency)
+                latency
             }
+        }.onFailure {
+            nodeDao.updateLatency(node.id, null)
         }
+    }
+
+    suspend fun testAllNodesLatency(
+        onProgress: (tested: Int, total: Int, ok: Int) -> Unit = { _, _, _ -> }
+    ): Pair<Int, Int> = withContext(Dispatchers.IO) {
+        val allNodes = nodeDao.getAll().map { it.toDomain() }
+        val total = allNodes.size
+        if (total == 0) return@withContext 0 to 0
+
+        val semaphore = Semaphore(BATCH_TEST_CONCURRENCY)
+        val testedCount = AtomicInteger(0)
+        val okCount = AtomicInteger(0)
+
+        coroutineScope {
+            allNodes.map { node ->
+                async {
+                    semaphore.withPermit {
+                        val res = testNodeLatency(node)
+                        val ok = if (res.isSuccess) okCount.incrementAndGet() else okCount.get()
+                        val tested = testedCount.incrementAndGet()
+                        onProgress(tested, total, ok)
+                    }
+                }
+            }.awaitAll()
+        }
+        okCount.get() to total
+    }
 
     // endregion
 
@@ -205,6 +303,27 @@ class UsagesRepository(
         return config
     }
 
+    suspend fun updateAccount(
+        accountId: String,
+        label: String,
+        routePolicy: RoutePolicy,
+        customEndpoint: String?,
+        newCredential: String? = null
+    ): AccountConfig? {
+        val existing = accountDao.getById(accountId) ?: return null
+        if (!newCredential.isNullOrBlank()) {
+            credentialStore.saveSecret(existing.credentialKey, newCredential.trim())
+        }
+        val providerType = ProviderType.valueOf(existing.providerType)
+        val updated = existing.copy(
+            label = label.trim().ifBlank { providerType.displayName },
+            routePolicyJson = json.encodeToString(routePolicy),
+            customEndpoint = customEndpoint?.trim()?.takeIf { it.isNotBlank() }
+        )
+        accountDao.upsert(updated)
+        return updated.toDomain()
+    }
+
     suspend fun updateAccountRoute(accountId: String, policy: RoutePolicy) {
         val existing = accountDao.getById(accountId) ?: return
         accountDao.upsert(existing.copy(routePolicyJson = json.encodeToString(policy)))
@@ -217,6 +336,7 @@ class UsagesRepository(
         }
         accountDao.deleteById(accountId)
         snapshotDao.deleteByAccountId(accountId)
+        onAccountDeleted(accountId)
     }
 
     suspend fun refreshAll(force: Boolean = false): Map<String, Result<ProviderQuotaSnapshot>> = coroutineScope {
@@ -246,53 +366,26 @@ class UsagesRepository(
             ?: return Result.failure(IllegalStateException("Unsupported provider: ${account.providerType}"))
 
         val credential = credentialStore.readSecret(account.credentialKey)
-            ?: return Result.failure(QuotaException.AuthExpired("本地凭证缺失，请重新添加"))
+            ?: return Result.failure(QuotaException.AuthExpired("本地凭证缺失，请点击编辑重新导入凭证"))
 
-        val result = when (val policy = account.routePolicy) {
-            is RoutePolicy.Direct -> {
-                val client = httpClientFactory.create(null)
-                provider.fetchQuota(account, credential, client)
-            }
-            is RoutePolicy.DefaultNode -> {
-                val node = nodeDao.getDefault()?.toDomain()
-                if (node == null) {
-                    Result.failure(QuotaException.ProxyUnavailable("请先在「节点」页导入并设置默认节点"))
-                } else {
-                    runCatching {
-                        proxyEngine.withProxy(node) { endpoint ->
-                            val client = httpClientFactory.create(endpoint)
-                            provider.fetchQuota(account, credential, client).getOrThrow()
-                        }
-                    }
-                }
-            }
-            is RoutePolicy.SpecificNode -> {
-                val node = nodeDao.getById(policy.nodeId)?.toDomain()
-                if (node == null) {
-                    Result.failure(QuotaException.ProxyUnavailable("指定的独享节点已不存在，请重新绑定"))
-                } else {
-                    runCatching {
-                        proxyEngine.withProxy(node) { endpoint ->
-                            val client = httpClientFactory.create(endpoint)
-                            provider.fetchQuota(account, credential, client).getOrThrow()
-                        }
-                    }
-                }
-            }
+        val result = executeWithRoutePolicy(account.routePolicy) { client ->
+            provider.fetchQuota(account, credential, client).getOrThrow()
         }
 
         val now = System.currentTimeMillis()
         result.onSuccess { snapshot ->
+            val notifiedMap = decodeNotifiedWindows(cached?.notifiedWindowsJson)
             snapshotDao.upsert(
                 QuotaSnapshotEntity(
                     accountId = account.accountId,
                     snapshotJson = json.encodeToString(snapshot),
                     lastError = null,
                     updatedAtEpochMs = now,
-                    lastNotifiedResetEpochMs = cached?.lastNotifiedResetEpochMs
+                    lastNotifiedResetEpochMs = cached?.lastNotifiedResetEpochMs,
+                    notifiedWindowsJson = cached?.notifiedWindowsJson
                 )
             )
-            onSnapshotUpdated(account, snapshot, cached?.lastNotifiedResetEpochMs)
+            onSnapshotUpdated(account, snapshot, notifiedMap)
         }.onFailure { err ->
             snapshotDao.upsert(
                 QuotaSnapshotEntity(
@@ -300,7 +393,8 @@ class UsagesRepository(
                     snapshotJson = cached?.snapshotJson,
                     lastError = err.message ?: "刷新失败",
                     updatedAtEpochMs = cached?.updatedAtEpochMs ?: now,
-                    lastNotifiedResetEpochMs = cached?.lastNotifiedResetEpochMs
+                    lastNotifiedResetEpochMs = cached?.lastNotifiedResetEpochMs,
+                    notifiedWindowsJson = cached?.notifiedWindowsJson
                 )
             )
         }
@@ -308,8 +402,8 @@ class UsagesRepository(
         return result
     }
 
-    suspend fun markResetNotified(accountId: String, resetEpochMs: Long) {
-        snapshotDao.updateLastNotifiedReset(accountId, resetEpochMs)
+    suspend fun markNotifiedWindows(accountId: String, notifiedWindows: Map<String, Long>) {
+        snapshotDao.updateNotifiedWindows(accountId, json.encodeToString(notifiedWindows))
     }
 
     suspend fun exchangeAntigravityOAuthCode(
@@ -317,43 +411,102 @@ class UsagesRepository(
         session: AntigravityOAuthSession,
         routePolicy: RoutePolicy
     ): Result<AntigravityOAuthResult> = withContext(Dispatchers.IO) {
-        when (routePolicy) {
-            is RoutePolicy.Direct -> runCatching {
-                val client = httpClientFactory.create(null)
-                AntigravityOAuthManager.exchangeCodeForCredential(code, session, client)
-            }
-            is RoutePolicy.DefaultNode -> {
-                val node = nodeDao.getDefault()?.toDomain()
-                if (node == null) {
-                    Result.failure(QuotaException.ProxyUnavailable("请先在「节点」页导入并设置默认节点，或切换为直连"))
-                } else {
-                    runCatching {
-                        proxyEngine.withProxy(node) { endpoint ->
-                            val client = httpClientFactory.create(endpoint)
-                            AntigravityOAuthManager.exchangeCodeForCredential(code, session, client)
-                        }
+        executeWithRoutePolicy(routePolicy) { client ->
+            AntigravityOAuthManager.exchangeCodeForCredential(code, session, client)
+        }
+    }
+
+    // endregion
+
+    /**
+     * Executes [block] with an [OkHttpClient] routed according to [routePolicy].
+     * For [RoutePolicy.DefaultNode], when auto-failover is enabled and the default node fails due
+     * to a proxy or network error (not an auth or parse error), automatically falls back to up to
+     * [MAX_FAILOVER_NODES] alternate nodes ordered by lowest measured latency.
+     */
+    private suspend fun <T> executeWithRoutePolicy(
+        routePolicy: RoutePolicy,
+        block: suspend (OkHttpClient) -> T
+    ): Result<T> = when (routePolicy) {
+        is RoutePolicy.Direct -> runCatching {
+            block(httpClientFactory.create(null))
+        }
+        is RoutePolicy.SpecificNode -> {
+            val node = nodeDao.getById(routePolicy.nodeId)?.toDomain()
+            if (node == null) {
+                Result.failure(QuotaException.ProxyUnavailable("指定的独享节点已不存在，请编辑账号重新选择"))
+            } else {
+                runCatching {
+                    proxyEngine.withProxy(node) { endpoint ->
+                        block(httpClientFactory.create(endpoint))
                     }
                 }
             }
-            is RoutePolicy.SpecificNode -> {
-                val node = nodeDao.getById(routePolicy.nodeId)?.toDomain()
-                if (node == null) {
-                    Result.failure(QuotaException.ProxyUnavailable("指定的独享节点已不存在，请重新选择"))
+        }
+        is RoutePolicy.DefaultNode -> {
+            val allNodes = nodeDao.getAll().map { it.toDomain() }
+            val primaryNode = allNodes.firstOrNull { it.isDefault } ?: allNodes.firstOrNull()
+            if (primaryNode == null) {
+                Result.failure(QuotaException.ProxyUnavailable("请先在「节点」页导入并设置默认节点"))
+            } else {
+                val primaryResult = runCatching {
+                    proxyEngine.withProxy(primaryNode) { endpoint ->
+                        block(httpClientFactory.create(endpoint))
+                    }
+                }
+                val firstError = primaryResult.exceptionOrNull()
+                if (primaryResult.isSuccess || firstError == null || !shouldAttemptFailover(firstError)) {
+                    primaryResult
                 } else {
-                    runCatching {
-                        proxyEngine.withProxy(node) { endpoint ->
-                            val client = httpClientFactory.create(endpoint)
-                            AntigravityOAuthManager.exchangeCodeForCredential(code, session, client)
+                    val autoFailover = runCatching { settingsFlow.first().enableProxyAutoFailover }
+                        .getOrDefault(true)
+                    if (!autoFailover) {
+                        primaryResult
+                    } else {
+                        val backups = allNodes
+                            .filter { it.id != primaryNode.id }
+                            .take(MAX_FAILOVER_NODES)
+                        var finalResult: Result<T> = primaryResult
+                        for (backup in backups) {
+                            val attempt = runCatching {
+                                proxyEngine.withProxy(backup) { endpoint ->
+                                    block(httpClientFactory.create(endpoint))
+                                }
+                            }
+                            if (attempt.isSuccess) {
+                                finalResult = attempt
+                                break
+                            }
+                            val backupErr = attempt.exceptionOrNull()
+                            if (backupErr != null && !shouldAttemptFailover(backupErr)) {
+                                finalResult = attempt
+                                break
+                            }
                         }
+                        finalResult
                     }
                 }
             }
         }
     }
 
-    // endregion
+    private fun shouldAttemptFailover(err: Throwable): Boolean = when (err) {
+        is QuotaException.AuthExpired,
+        is QuotaException.ParseError -> false
+        else -> true
+    }
 
-    private fun fetchText(client: okhttp3.OkHttpClient, url: String): String {
+    private fun decodeNotifiedWindows(raw: String?): Map<String, Long> {
+        if (raw.isNullOrBlank()) return emptyMap()
+        return runCatching { json.decodeFromString<Map<String, Long>>(raw) }.getOrDefault(emptyMap())
+    }
+
+    private fun deriveSubscriptionName(url: String): String {
+        val host = runCatching { Uri.parse(url).host }.getOrNull()
+        return host?.takeIf { it.isNotBlank() } ?: url.take(36)
+    }
+
+    private fun fetchText(client: OkHttpClient, url: String): String {
         val req = Request.Builder()
             .url(url)
             .header("User-Agent", "v2rayN/6.60")
@@ -390,6 +543,15 @@ class UsagesRepository(
         lastLatencyMs = lastLatencyMs
     )
 
+    private fun SubscriptionEntity.toDomain() = SubscriptionSource(
+        url = url,
+        name = name,
+        viaDefaultNode = viaDefaultNode,
+        lastUpdatedEpochMs = lastUpdatedEpochMs,
+        nodeCount = nodeCount,
+        lastError = lastError
+    )
+
     private fun AccountEntity.toDomain() = AccountConfig(
         accountId = accountId,
         providerType = ProviderType.valueOf(providerType),
@@ -413,5 +575,7 @@ class UsagesRepository(
 
     companion object {
         private const val DEBOUNCE_MS = 30_000L
+        private const val BATCH_TEST_CONCURRENCY = 3
+        private const val MAX_FAILOVER_NODES = 3
     }
 }

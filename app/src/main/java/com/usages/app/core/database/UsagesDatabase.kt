@@ -2,6 +2,8 @@ package com.usages.app.core.database
 
 import android.content.Context
 import androidx.room.*
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
 @Entity(tableName = "proxy_nodes")
@@ -16,6 +18,16 @@ data class ProxyNodeEntity(
     val subscriptionUrl: String?,
     val isDefault: Boolean,
     val lastLatencyMs: Int?
+)
+
+@Entity(tableName = "subscriptions")
+data class SubscriptionEntity(
+    @PrimaryKey val url: String,
+    val name: String,
+    val viaDefaultNode: Boolean,
+    val lastUpdatedEpochMs: Long?,
+    val nodeCount: Int,
+    val lastError: String?
 )
 
 @Entity(tableName = "accounts")
@@ -35,7 +47,8 @@ data class QuotaSnapshotEntity(
     val snapshotJson: String?,
     val lastError: String?,
     val updatedAtEpochMs: Long,
-    val lastNotifiedResetEpochMs: Long?
+    val lastNotifiedResetEpochMs: Long?,
+    val notifiedWindowsJson: String? = null
 )
 
 @Dao
@@ -43,7 +56,7 @@ interface ProxyNodeDao {
     @Query("SELECT * FROM proxy_nodes ORDER BY isDefault DESC, COALESCE(lastLatencyMs, 999999) ASC")
     fun observeAll(): Flow<List<ProxyNodeEntity>>
 
-    @Query("SELECT * FROM proxy_nodes")
+    @Query("SELECT * FROM proxy_nodes ORDER BY isDefault DESC, COALESCE(lastLatencyMs, 999999) ASC")
     suspend fun getAll(): List<ProxyNodeEntity>
 
     @Query("SELECT * FROM proxy_nodes WHERE id = :id LIMIT 1")
@@ -66,6 +79,24 @@ interface ProxyNodeDao {
 
     @Query("DELETE FROM proxy_nodes WHERE subscriptionUrl = :url")
     suspend fun deleteBySubscription(url: String)
+}
+
+@Dao
+interface SubscriptionDao {
+    @Query("SELECT * FROM subscriptions ORDER BY COALESCE(lastUpdatedEpochMs, 0) DESC, name ASC")
+    fun observeAll(): Flow<List<SubscriptionEntity>>
+
+    @Query("SELECT * FROM subscriptions")
+    suspend fun getAll(): List<SubscriptionEntity>
+
+    @Query("SELECT * FROM subscriptions WHERE url = :url LIMIT 1")
+    suspend fun getByUrl(url: String): SubscriptionEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(subscription: SubscriptionEntity)
+
+    @Query("DELETE FROM subscriptions WHERE url = :url")
+    suspend fun deleteByUrl(url: String)
 }
 
 @Dao
@@ -103,26 +134,67 @@ interface QuotaSnapshotDao {
     @Query("UPDATE quota_snapshots SET lastNotifiedResetEpochMs = :resetMs WHERE accountId = :accountId")
     suspend fun updateLastNotifiedReset(accountId: String, resetMs: Long)
 
+    @Query("UPDATE quota_snapshots SET notifiedWindowsJson = :notifiedJson WHERE accountId = :accountId")
+    suspend fun updateNotifiedWindows(accountId: String, notifiedJson: String)
+
     @Query("DELETE FROM quota_snapshots WHERE accountId = :accountId")
     suspend fun deleteByAccountId(accountId: String)
 }
 
 @Database(
-    entities = [ProxyNodeEntity::class, AccountEntity::class, QuotaSnapshotEntity::class],
-    version = 1,
+    entities = [
+        ProxyNodeEntity::class,
+        SubscriptionEntity::class,
+        AccountEntity::class,
+        QuotaSnapshotEntity::class
+    ],
+    version = 2,
     exportSchema = false
 )
 abstract class UsagesDatabase : RoomDatabase() {
     abstract fun proxyNodeDao(): ProxyNodeDao
+    abstract fun subscriptionDao(): SubscriptionDao
     abstract fun accountDao(): AccountDao
     abstract fun quotaSnapshotDao(): QuotaSnapshotDao
 
     companion object {
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `subscriptions` (
+                        `url` TEXT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `viaDefaultNode` INTEGER NOT NULL,
+                        `lastUpdatedEpochMs` INTEGER,
+                        `nodeCount` INTEGER NOT NULL,
+                        `lastError` TEXT,
+                        PRIMARY KEY(`url`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    INSERT OR IGNORE INTO `subscriptions` (
+                        `url`, `name`, `viaDefaultNode`, `lastUpdatedEpochMs`, `nodeCount`, `lastError`
+                    )
+                    SELECT `subscriptionUrl`, `subscriptionUrl`, 0, NULL, COUNT(*), NULL
+                    FROM `proxy_nodes`
+                    WHERE `subscriptionUrl` IS NOT NULL AND `subscriptionUrl` != ''
+                    GROUP BY `subscriptionUrl`
+                    """.trimIndent()
+                )
+                db.execSQL("ALTER TABLE `quota_snapshots` ADD COLUMN `notifiedWindowsJson` TEXT")
+            }
+        }
+
         fun create(context: Context): UsagesDatabase =
             Room.databaseBuilder(
                 context.applicationContext,
                 UsagesDatabase::class.java,
                 "usages.db"
-            ).build()
+            )
+                .addMigrations(MIGRATION_1_2)
+                .build()
     }
 }

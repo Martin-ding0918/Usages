@@ -9,6 +9,7 @@ import com.usages.app.core.model.AppSettings
 import com.usages.app.core.model.ProviderType
 import com.usages.app.core.model.ProxyNode
 import com.usages.app.core.model.RoutePolicy
+import com.usages.app.core.model.SubscriptionSource
 import com.usages.app.feature.widget.MultiAccountWidget
 import com.usages.app.feature.widget.SingleAccountWidget
 import com.usages.app.provider.antigravity.ActiveAntigravityOAuthSession
@@ -40,11 +41,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val nodes: StateFlow<List<ProxyNode>> = repository.nodesFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
+    val subscriptions: StateFlow<List<SubscriptionSource>> = repository.subscriptionsFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
     val settings: StateFlow<AppSettings> = repository.settingsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), AppSettings())
 
     private val _isRefreshing = MutableStateFlow(false)
     val isRefreshing: StateFlow<Boolean> = _isRefreshing.asStateFlow()
+
+    private val _isBatchTestingNodes = MutableStateFlow(false)
+    val isBatchTestingNodes: StateFlow<Boolean> = _isBatchTestingNodes.asStateFlow()
 
     private val _nodeStatusMessage = MutableStateFlow<String?>(null)
     val nodeStatusMessage: StateFlow<String?> = _nodeStatusMessage.asStateFlow()
@@ -54,10 +61,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private var activeOAuthSession: ActiveAntigravityOAuthSession? = null
     private var oauthWaitJob: Job? = null
+    private var batchTestJob: Job? = null
 
     val isLibboxAvailable: Boolean = app.proxyEngine.isLibboxAvailable()
 
-    fun refreshAll(force: Boolean = false) {
+    fun refreshAll(force: Boolean = true) {
         viewModelScope.launch {
             _isRefreshing.value = true
             try {
@@ -89,9 +97,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         customEndpoint: String?
     ) {
         viewModelScope.launch {
-            val created = repository.addAccount(providerType, label, credential, routePolicy, customEndpoint)
-            repository.refreshAccount(created, force = true)
-            updateWidgets()
+            _isRefreshing.value = true
+            try {
+                val created = repository.addAccount(providerType, label, credential, routePolicy, customEndpoint)
+                repository.refreshAccount(created, force = true)
+                updateWidgets()
+            } finally {
+                _isRefreshing.value = false
+            }
+        }
+    }
+
+    fun updateAccount(
+        accountId: String,
+        label: String,
+        routePolicy: RoutePolicy,
+        customEndpoint: String?,
+        newCredential: String?
+    ) {
+        viewModelScope.launch {
+            _isRefreshing.value = true
+            try {
+                val updated = repository.updateAccount(
+                    accountId = accountId,
+                    label = label,
+                    routePolicy = routePolicy,
+                    customEndpoint = customEndpoint,
+                    newCredential = newCredential
+                )
+                if (updated != null) {
+                    repository.refreshAccount(updated, force = true)
+                    updateWidgets()
+                }
+            } finally {
+                _isRefreshing.value = false
+            }
         }
     }
 
@@ -128,7 +168,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 active.close()
             } catch (err: Exception) {
                 active.close()
-                // Only surface error if not already superseded by manual callback submission
                 if (_antigravityOAuthState.value is AntigravityOAuthUiState.WaitingForBrowser) {
                     _antigravityOAuthState.value = AntigravityOAuthUiState.Error(
                         message = err.message ?: "网页授权失败",
@@ -201,14 +240,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun importSubscription(url: String, viaDefaultNode: Boolean) {
+    fun importSubscription(url: String, viaDefaultNode: Boolean, name: String? = null) {
         viewModelScope.launch {
             _nodeStatusMessage.value = "正在拉取订阅..."
-            val result = repository.importSubscriptionUrl(url, viaDefaultNode)
+            val result = repository.importSubscriptionUrl(url, viaDefaultNode, customName = name)
             _nodeStatusMessage.value = result.fold(
                 onSuccess = { "订阅更新成功，共导入 $it 个节点" },
                 onFailure = { "订阅拉取失败: ${it.message}" }
             )
+        }
+    }
+
+    fun refreshSubscription(url: String) {
+        viewModelScope.launch {
+            _nodeStatusMessage.value = "正在更新订阅..."
+            val result = repository.refreshSubscription(url)
+            _nodeStatusMessage.value = result.fold(
+                onSuccess = { "订阅已更新，共 $it 个节点" },
+                onFailure = { "订阅更新失败: ${it.message}" }
+            )
+        }
+    }
+
+    fun deleteSubscription(url: String, deleteNodes: Boolean = true) {
+        viewModelScope.launch {
+            repository.deleteSubscription(url, deleteNodes = deleteNodes)
+            _nodeStatusMessage.value = if (deleteNodes) "已删除订阅及其节点" else "已移除订阅记录"
         }
     }
 
@@ -227,6 +284,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 onSuccess = { "${node.name} 连通正常 (${it}ms)" },
                 onFailure = { "${node.name} 测速失败: ${it.message}" }
             )
+        }
+    }
+
+    fun testAllNodesLatency() {
+        if (_isBatchTestingNodes.value) return
+        batchTestJob = viewModelScope.launch {
+            _isBatchTestingNodes.value = true
+            _nodeStatusMessage.value = "正在批量测速..."
+            try {
+                val (ok, total) = repository.testAllNodesLatency { tested, all, passed ->
+                    _nodeStatusMessage.value = "正在测速 $tested/$all（可用 $passed）..."
+                }
+                _nodeStatusMessage.value = if (total == 0) {
+                    "暂无可测速的节点"
+                } else {
+                    "全部测速完成：$ok/$total 个节点可用，已按延迟排序"
+                }
+            } finally {
+                _isBatchTestingNodes.value = false
+            }
         }
     }
 
@@ -252,6 +329,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         cancelAntigravityWebLogin()
+        batchTestJob?.cancel()
         super.onCleared()
     }
 }

@@ -3,6 +3,7 @@ package com.usages.app.feature.dashboard
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -10,11 +11,16 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -23,12 +29,14 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.usages.app.AntigravityOAuthUiState
 import com.usages.app.core.database.AccountWithQuota
 import com.usages.app.core.model.*
+import com.usages.app.core.util.QuotaFormatters
+import kotlinx.coroutines.delay
 import java.util.Locale
-import kotlin.math.max
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -40,12 +48,27 @@ fun DashboardScreen(
     onRefreshAll: () -> Unit,
     onRefreshAccount: (String) -> Unit,
     onAddAccount: (ProviderType, String, String, RoutePolicy, String?) -> Unit,
+    onUpdateAccount: (String, String, RoutePolicy, String?, String?) -> Unit,
     onDeleteAccount: (String) -> Unit,
     onStartAntigravityWebLogin: (RoutePolicy, (String) -> Unit) -> Unit,
     onSubmitAntigravityManualCallback: (String, RoutePolicy) -> Unit,
     onCancelAntigravityWebLogin: () -> Unit
 ) {
     var showAddDialog by remember { mutableStateOf(false) }
+    var editingAccount by remember { mutableStateOf<AccountConfig?>(null) }
+    var pendingDeleteAccount by remember { mutableStateOf<AccountConfig?>(null) }
+
+    // Live ticker so countdowns and "updated X min ago" stay fresh without manual refresh
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(30_000L)
+            nowMs = System.currentTimeMillis()
+        }
+    }
+    LaunchedEffect(accounts) {
+        nowMs = System.currentTimeMillis()
+    }
 
     Scaffold(
         topBar = {
@@ -92,17 +115,25 @@ fun DashboardScreen(
                     }
                 }
             } else {
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                PullToRefreshBox(
+                    isRefreshing = isRefreshing,
+                    onRefresh = onRefreshAll,
+                    modifier = Modifier.fillMaxSize()
                 ) {
-                    items(accounts, key = { it.account.accountId }) { item ->
-                        AccountQuotaCard(
-                            item = item,
-                            onRefresh = { onRefreshAccount(item.account.accountId) },
-                            onDelete = { onDeleteAccount(item.account.accountId) }
-                        )
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        items(accounts, key = { it.account.accountId }) { item ->
+                            AccountQuotaCard(
+                                item = item,
+                                nowMs = nowMs,
+                                onRefresh = { onRefreshAccount(item.account.accountId) },
+                                onEdit = { editingAccount = item.account },
+                                onDelete = { pendingDeleteAccount = item.account }
+                            )
+                        }
                     }
                 }
             }
@@ -127,12 +158,61 @@ fun DashboardScreen(
             onCancelAntigravityWebLogin = onCancelAntigravityWebLogin
         )
     }
+
+    editingAccount?.let { account ->
+        EditAccountDialog(
+            account = account,
+            nodes = nodes,
+            antigravityOAuthState = antigravityOAuthState,
+            onDismiss = {
+                onCancelAntigravityWebLogin()
+                editingAccount = null
+            },
+            onConfirm = { label, policy, endpoint, newCred ->
+                onCancelAntigravityWebLogin()
+                onUpdateAccount(account.accountId, label, policy, endpoint, newCred)
+                editingAccount = null
+            },
+            onStartAntigravityWebLogin = onStartAntigravityWebLogin,
+            onSubmitAntigravityManualCallback = onSubmitAntigravityManualCallback
+        )
+    }
+
+    pendingDeleteAccount?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteAccount = null },
+            title = { Text("删除订阅账号") },
+            text = {
+                Text("确定删除「${target.label}」吗？本地加密凭证与已预约的重置提醒将一并清除。")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onDeleteAccount(target.accountId)
+                        pendingDeleteAccount = null
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error
+                    )
+                ) {
+                    Text("删除")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteAccount = null }) {
+                    Text("取消")
+                }
+            }
+        )
+    }
 }
 
 @Composable
 private fun AccountQuotaCard(
     item: AccountWithQuota,
+    nowMs: Long,
     onRefresh: () -> Unit,
+    onEdit: () -> Unit,
     onDelete: () -> Unit
 ) {
     ElevatedCard(modifier = Modifier.fillMaxWidth()) {
@@ -147,7 +227,7 @@ private fun AccountQuotaCard(
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
-                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                        overflow = TextOverflow.Ellipsis
                     )
                     Spacer(Modifier.height(2.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -165,12 +245,15 @@ private fun AccountQuotaCard(
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
-                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
                 IconButton(onClick = onRefresh) {
                     Icon(Icons.Default.Refresh, contentDescription = "刷新")
+                }
+                IconButton(onClick = onEdit) {
+                    Icon(Icons.Default.Edit, contentDescription = "编辑")
                 }
                 IconButton(onClick = onDelete) {
                     Icon(Icons.Default.Delete, contentDescription = "删除")
@@ -184,13 +267,19 @@ private fun AccountQuotaCard(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error
                 )
+                TextButton(
+                    onClick = onEdit,
+                    contentPadding = PaddingValues(horizontal = 0.dp, vertical = 2.dp)
+                ) {
+                    Text("编辑路由或重新授权", style = MaterialTheme.typography.labelMedium)
+                }
             }
 
             val snapshot = item.snapshot
             if (snapshot != null) {
                 Spacer(Modifier.height(12.dp))
                 snapshot.windows.forEach { window ->
-                    QuotaWindowBar(window)
+                    QuotaWindowBar(window = window, nowMs = nowMs)
                     Spacer(Modifier.height(8.dp))
                 }
 
@@ -214,7 +303,7 @@ private fun AccountQuotaCard(
             item.updatedAtEpochMs?.let { ts ->
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    text = "更新于 ${formatRelativeAgo(ts)}",
+                    text = "更新于 ${QuotaFormatters.formatRelativeAgo(ts, nowMs = nowMs)}",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -224,7 +313,7 @@ private fun AccountQuotaCard(
 }
 
 @Composable
-private fun QuotaWindowBar(window: QuotaWindow) {
+private fun QuotaWindowBar(window: QuotaWindow, nowMs: Long) {
     val remaining = (100f - window.usedPercent).coerceIn(0f, 100f)
     val barColor = remainingColor(remaining)
     Column(modifier = Modifier.fillMaxWidth()) {
@@ -236,11 +325,13 @@ private fun QuotaWindowBar(window: QuotaWindow) {
                 text = window.label,
                 style = MaterialTheme.typography.bodySmall,
                 maxLines = 1,
-                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
             Spacer(Modifier.width(8.dp))
-            val resetText = window.resetAtEpochMs?.let { " · ${formatCountdown(it)}" }.orEmpty()
+            val resetText = window.resetAtEpochMs?.let {
+                " · ${QuotaFormatters.formatResetCountdown(it, nowMs = nowMs)}"
+            }.orEmpty()
             Text(
                 text = "剩 ${remaining.toInt()}%$resetText",
                 style = MaterialTheme.typography.labelMedium,
@@ -295,7 +386,6 @@ private fun AddAccountDialog(
         }
     }
 
-    // Auto-fill credential and email label once Google web OAuth succeeds
     LaunchedEffect(antigravityOAuthState) {
         if (antigravityOAuthState is AntigravityOAuthUiState.Success) {
             credential = antigravityOAuthState.credentialJson
@@ -337,30 +427,13 @@ private fun AddAccountDialog(
                     }
                 }
 
-                // Route selection placed before web login so token exchange uses the chosen proxy node
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text("直连（不走代理节点）")
-                    Switch(checked = useDirect, onCheckedChange = { useDirect = it })
-                }
-
-                if (!useDirect && nodes.isNotEmpty()) {
-                    Text("可选：绑定独享节点（不选则走全局默认节点）", style = MaterialTheme.typography.labelSmall)
-                    nodes.take(5).forEach { node ->
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            RadioButton(
-                                selected = specificNodeId == node.id,
-                                onClick = {
-                                    specificNodeId = if (specificNodeId == node.id) null else node.id
-                                }
-                            )
-                            Text("${node.name} (${node.protocol})", maxLines = 1)
-                        }
-                    }
-                }
+                RoutePolicyEditor(
+                    useDirect = useDirect,
+                    onUseDirectChange = { useDirect = it },
+                    specificNodeId = specificNodeId,
+                    onSpecificNodeChange = { specificNodeId = it },
+                    nodes = nodes
+                )
 
                 if (selectedType == ProviderType.ANTIGRAVITY) {
                     AntigravityWebLoginSection(
@@ -428,6 +501,308 @@ private fun AddAccountDialog(
 }
 
 @Composable
+private fun EditAccountDialog(
+    account: AccountConfig,
+    nodes: List<ProxyNode>,
+    antigravityOAuthState: AntigravityOAuthUiState,
+    onDismiss: () -> Unit,
+    onConfirm: (String, RoutePolicy, String?, String?) -> Unit,
+    onStartAntigravityWebLogin: (RoutePolicy, (String) -> Unit) -> Unit,
+    onSubmitAntigravityManualCallback: (String, RoutePolicy) -> Unit
+) {
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+
+    var label by remember(account.accountId) { mutableStateOf(account.label) }
+    var customEndpoint by remember(account.accountId) { mutableStateOf(account.customEndpoint.orEmpty()) }
+    var useDirect by remember(account.accountId) { mutableStateOf(account.routePolicy is RoutePolicy.Direct) }
+    var specificNodeId by remember(account.accountId) {
+        mutableStateOf((account.routePolicy as? RoutePolicy.SpecificNode)?.nodeId)
+    }
+    var newCredential by remember(account.accountId) { mutableStateOf("") }
+    var manualCallbackUrl by remember(account.accountId) { mutableStateOf("") }
+
+    fun currentRoutePolicy(): RoutePolicy = when {
+        useDirect -> RoutePolicy.Direct
+        specificNodeId != null -> RoutePolicy.SpecificNode(specificNodeId!!)
+        else -> RoutePolicy.DefaultNode
+    }
+
+    fun openBrowserUrl(url: String) {
+        runCatching {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        }.onFailure {
+            Toast.makeText(context, "未找到浏览器，请复制登录链接手动打开", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    LaunchedEffect(antigravityOAuthState) {
+        if (antigravityOAuthState is AntigravityOAuthUiState.Success) {
+            newCredential = antigravityOAuthState.credentialJson
+            if (label.isBlank() && !antigravityOAuthState.email.isNullOrBlank()) {
+                label = antigravityOAuthState.email
+            }
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("编辑订阅账号") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f),
+                    shape = MaterialTheme.shapes.small
+                ) {
+                    Text(
+                        text = "平台：${account.providerType.displayName}",
+                        style = MaterialTheme.typography.labelLarge,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
+                }
+
+                OutlinedTextField(
+                    value = label,
+                    onValueChange = { label = it },
+                    label = { Text("账号备注") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                RoutePolicyEditor(
+                    useDirect = useDirect,
+                    onUseDirectChange = { useDirect = it },
+                    specificNodeId = specificNodeId,
+                    onSpecificNodeChange = { specificNodeId = it },
+                    nodes = nodes
+                )
+
+                if (account.providerType == ProviderType.ANTIGRAVITY) {
+                    AntigravityWebLoginSection(
+                        state = antigravityOAuthState,
+                        manualCallbackUrl = manualCallbackUrl,
+                        onManualCallbackChange = { manualCallbackUrl = it },
+                        onStartWebLogin = {
+                            manualCallbackUrl = ""
+                            onStartAntigravityWebLogin(currentRoutePolicy()) { url ->
+                                openBrowserUrl(url)
+                            }
+                        },
+                        onCopyAuthUrl = { url ->
+                            clipboard.setText(AnnotatedString(url))
+                            Toast.makeText(context, "已复制 Google 登录链接", Toast.LENGTH_SHORT).show()
+                        },
+                        onReopenUrl = { url -> openBrowserUrl(url) },
+                        onSubmitManualCallback = {
+                            onSubmitAntigravityManualCallback(manualCallbackUrl, currentRoutePolicy())
+                        },
+                        titleText = "原地重新授权（Google 网页登录）"
+                    )
+                }
+
+                OutlinedTextField(
+                    value = newCredential,
+                    onValueChange = { newCredential = it },
+                    label = { Text("更新凭证 Key / Token（留空保持不变）") },
+                    supportingText = { Text("仅在需要更换或重新导入凭证时填写") },
+                    minLines = 2,
+                    maxLines = 4,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                OutlinedTextField(
+                    value = customEndpoint,
+                    onValueChange = { customEndpoint = it },
+                    label = { Text("自定义查询接口 URL（留空用默认）") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    onConfirm(
+                        label,
+                        currentRoutePolicy(),
+                        customEndpoint.ifBlank { null },
+                        newCredential.ifBlank { null }
+                    )
+                },
+                enabled = antigravityOAuthState !is AntigravityOAuthUiState.ExchangingToken
+            ) {
+                Text("保存并刷新")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        }
+    )
+}
+
+@Composable
+private fun RoutePolicyEditor(
+    useDirect: Boolean,
+    onUseDirectChange: (Boolean) -> Unit,
+    specificNodeId: String?,
+    onSpecificNodeChange: (String?) -> Unit,
+    nodes: List<ProxyNode>
+) {
+    var showNodePicker by remember { mutableStateOf(false) }
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Text("直连（不走代理节点）")
+        Switch(checked = useDirect, onCheckedChange = onUseDirectChange)
+    }
+
+    if (!useDirect) {
+        val selectedNode = nodes.firstOrNull { it.id == specificNodeId }
+        val defaultNode = nodes.firstOrNull { it.isDefault }
+        val currentSummary = when {
+            selectedNode != null -> "独享节点：${selectedNode.name} (${selectedNode.protocol.uppercase()})"
+            specificNodeId != null -> "已绑定的节点不存在（点击重选）"
+            defaultNode != null -> "跟随全局默认（${defaultNode.name}）"
+            else -> "跟随全局默认（尚未导入节点）"
+        }
+
+        OutlinedCard(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(enabled = nodes.isNotEmpty()) { showNodePicker = true }
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "代理节点路由",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = currentSummary,
+                        style = MaterialTheme.typography.bodySmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (nodes.isNotEmpty()) {
+                    Icon(Icons.Default.ChevronRight, contentDescription = "选择节点")
+                }
+            }
+        }
+    }
+
+    if (showNodePicker) {
+        NodePickerDialog(
+            nodes = nodes,
+            selectedNodeId = specificNodeId,
+            onSelect = { nodeId ->
+                onSpecificNodeChange(nodeId)
+                showNodePicker = false
+            },
+            onDismiss = { showNodePicker = false }
+        )
+    }
+}
+
+@Composable
+private fun NodePickerDialog(
+    nodes: List<ProxyNode>,
+    selectedNodeId: String?,
+    onSelect: (String?) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var query by remember { mutableStateOf("") }
+    val filtered = remember(nodes, query) {
+        val q = query.trim().lowercase()
+        if (q.isBlank()) nodes
+        else nodes.filter {
+            it.name.lowercase().contains(q) ||
+                it.protocol.lowercase().contains(q) ||
+                it.host.lowercase().contains(q)
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("选择代理节点（共 ${nodes.size} 个）") },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    placeholder = { Text("搜索节点名 / 协议 / 域名") },
+                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 320.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    item(key = "follow_default") {
+                        ListItem(
+                            headlineContent = {
+                                Text("跟随全局默认节点（支持故障自动切换）", fontWeight = FontWeight.Medium)
+                            },
+                            trailingContent = {
+                                if (selectedNodeId == null) {
+                                    Icon(Icons.Default.Check, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                                }
+                            },
+                            modifier = Modifier.clickable { onSelect(null) }
+                        )
+                        HorizontalDivider()
+                    }
+                    items(filtered, key = { it.id }) { node ->
+                        val latencyText = node.lastLatencyMs?.let { "${it}ms" } ?: "未测速"
+                        val defaultBadge = if (node.isDefault) " · 默认" else ""
+                        ListItem(
+                            headlineContent = {
+                                Text(node.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            },
+                            supportingContent = {
+                                Text("${node.protocol.uppercase()} · $latencyText$defaultBadge")
+                            },
+                            trailingContent = {
+                                if (selectedNodeId == node.id) {
+                                    Icon(Icons.Default.Check, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                                }
+                            },
+                            modifier = Modifier.clickable { onSelect(node.id) }
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("关闭") }
+        }
+    )
+}
+
+@Composable
 private fun AntigravityWebLoginSection(
     state: AntigravityOAuthUiState,
     manualCallbackUrl: String,
@@ -435,7 +810,8 @@ private fun AntigravityWebLoginSection(
     onStartWebLogin: () -> Unit,
     onCopyAuthUrl: (String) -> Unit,
     onReopenUrl: (String) -> Unit,
-    onSubmitManualCallback: () -> Unit
+    onSubmitManualCallback: () -> Unit,
+    titleText: String = "方式一：Google 网页一键登录（推荐）"
 ) {
     Surface(
         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
@@ -447,7 +823,7 @@ private fun AntigravityWebLoginSection(
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Text(
-                text = "方式一：Google 网页一键登录（推荐）",
+                text = titleText,
                 style = MaterialTheme.typography.labelLarge,
                 fontWeight = FontWeight.SemiBold
             )
@@ -525,7 +901,7 @@ private fun AntigravityWebLoginSection(
                 is AntigravityOAuthUiState.Success -> {
                     val who = state.email?.let { "（$it）" }.orEmpty()
                     Text(
-                        text = "✓ 已成功获取 Google 授权凭证$who，直接点击下方「保存」即可刷新额度。",
+                        text = "✓ 已成功获取 Google 授权凭证$who，直接点击下方保存即可刷新额度。",
                         style = MaterialTheme.typography.bodySmall,
                         color = Color(0xFF10B981)
                     )
@@ -564,25 +940,4 @@ private fun remainingColor(remainingPercent: Float): Color = when {
     remainingPercent >= 50f -> Color(0xFF10B981)
     remainingPercent >= 20f -> Color(0xFFF59E0B)
     else -> Color(0xFFEF4444)
-}
-
-private fun formatCountdown(resetAtEpochMs: Long): String {
-    val diffMin = max(0L, (resetAtEpochMs - System.currentTimeMillis()) / 60_000L)
-    val days = diffMin / (60 * 24)
-    val hours = (diffMin % (60 * 24)) / 60
-    val mins = diffMin % 60
-    return when {
-        days > 0 -> "${days}d ${hours}h 后重置"
-        hours > 0 -> "${hours}h ${mins}m 后重置"
-        else -> "${mins}m 后重置"
-    }
-}
-
-private fun formatRelativeAgo(updatedAtMs: Long): String {
-    val diffSec = max(0L, (System.currentTimeMillis() - updatedAtMs) / 1000L)
-    return when {
-        diffSec < 60 -> "刚刚"
-        diffSec < 3600 -> "${diffSec / 60} 分钟前"
-        else -> "${diffSec / 3600} 小时前"
-    }
 }

@@ -88,9 +88,20 @@ sealed class QuotaException(message: String, cause: Throwable? = null) : Excepti
 }
 
 @Serializable
+data class SubscriptionSource(
+    val url: String,
+    val name: String,
+    val viaDefaultNode: Boolean = false,
+    val lastUpdatedEpochMs: Long? = null,
+    val nodeCount: Int = 0,
+    val lastError: String? = null
+)
+
+@Serializable
 data class AppSettings(
     val refreshIntervalMinutes: Long = 30L,
     val lowQuotaAlertThresholdPercent: Int = 85,
     val enableLowQuotaAlert: Boolean = true,
-    val enableResetReminder: Boolean = true
+    val enableResetReminder: Boolean = true,
+    val enableProxyAutoFailover: Boolean = true
 )

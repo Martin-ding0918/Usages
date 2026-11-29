@@ -1,7 +1,8 @@
 <resources>
     <string name="app_name">Usages</string>
     <string name="widget_single_label">AI 额度单卡 (2×2)</string>
-    <string name="widget_single_desc">在桌面快速查看单个 AI 订阅的剩余额度与重置时间</string>
+    <string name="widget_single_desc">在桌面快速查看指定 AI 订阅的 5 小时/周剩余额度与倒计时</string>
+    <string name="widget_single_config_label">绑定订阅账号</string>
     <string name="widget_multi_label">AI 额度聚合 (4×2)</string>
-    <string name="widget_multi_desc">同屏查看 Antigravity、Kimi Code、OpenCode 剩余额度</string>
+    <string name="widget_multi_desc">同屏滚动查看所有订阅的剩余额度与重置倒计时</string>
 </resources>

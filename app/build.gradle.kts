@@ -6,6 +6,21 @@ plugins {
     alias(libs.plugins.ksp)
 }
 
+val releaseKeystorePath = System.getenv("RELEASE_KEYSTORE_PATH")
+    ?: providers.gradleProperty("RELEASE_KEYSTORE_PATH").orNull
+val releaseKeystorePassword = System.getenv("RELEASE_KEYSTORE_PASSWORD")
+    ?: providers.gradleProperty("RELEASE_KEYSTORE_PASSWORD").orNull
+val releaseKeyAlias = System.getenv("RELEASE_KEY_ALIAS")
+    ?: providers.gradleProperty("RELEASE_KEY_ALIAS").orNull
+val releaseKeyPassword = System.getenv("RELEASE_KEY_PASSWORD")
+    ?: providers.gradleProperty("RELEASE_KEY_PASSWORD").orNull
+
+val hasReleaseSigning = !releaseKeystorePath.isNullOrBlank() &&
+    !releaseKeystorePassword.isNullOrBlank() &&
+    !releaseKeyAlias.isNullOrBlank() &&
+    !releaseKeyPassword.isNullOrBlank() &&
+    file(releaseKeystorePath).exists()
+
 android {
     namespace = "com.usages.app"
     compileSdk = 35
@@ -14,13 +29,26 @@ android {
         applicationId = "com.usages.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
+    }
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(releaseKeystorePath!!)
+                storePassword = releaseKeystorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+                enableV1Signing = true
+                enableV2Signing = true
+            }
         }
     }
 
@@ -32,6 +60,9 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

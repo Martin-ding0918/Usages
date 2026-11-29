@@ -52,18 +52,23 @@ class UsagesApplication : Application() {
             proxyEngine = proxyEngine,
             httpClientFactory = httpClientFactory,
             providers = providers,
-            onSnapshotUpdated = { account, snapshot, lastNotifiedReset ->
+            onSnapshotUpdated = { account, snapshot, notifiedWindows ->
                 val settings = repository.settingsFlow.first()
                 QuotaAlertManager.evaluateAndNotify(
                     context = this,
                     account = account,
                     snapshot = snapshot,
                     settings = settings,
-                    lastNotifiedResetEpochMs = lastNotifiedReset,
-                    onMarkedNotified = { resetKey ->
-                        appScope.launch { repository.markResetNotified(account.accountId, resetKey) }
+                    notifiedWindows = notifiedWindows,
+                    onNotifiedWindowsUpdated = { updatedMap ->
+                        appScope.launch {
+                            repository.markNotifiedWindows(account.accountId, updatedMap)
+                        }
                     }
                 )
+            },
+            onAccountDeleted = { accountId ->
+                QuotaAlertManager.cancelAccountAlarms(this, accountId)
             }
         )
 
