@@ -1,9 +1,11 @@
 <resources>
     <string name="app_name">Usages</string>
+    <string name="widget_bento_label">AI 额度四宫格 (2×2)</string>
+    <string name="widget_bento_desc">苹果 Bento 风格 2×2 四宫格，一眼查看 4 个平台的剩余额度与余额</string>
     <string name="widget_single_label">AI 额度单卡 (2×2)</string>
-    <string name="widget_single_desc">在桌面快速查看指定 AI 订阅的剩余额度、余额与重置倒计时</string>
+    <string name="widget_single_desc">苹果风单账号专注卡片，查看指定 AI 订阅的剩余额度、余额与倒计时</string>
     <string name="widget_single_config_label">绑定订阅账号</string>
     <string name="widget_multi_label">AI 额度聚合 (4×2)</string>
-    <string name="widget_multi_desc">同屏滚动查看自选或全部订阅的剩余额度、余额与重置倒计时</string>
-    <string name="widget_multi_config_label">选择聚合展示账号</string>
+    <string name="widget_multi_desc">苹果 Bento 宽幅卡片，同屏查看多个订阅的余量、余额与重置倒计时</string>
+    <string name="widget_multi_config_label">选择展示账号</string>
 </resources>

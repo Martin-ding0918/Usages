@@ -569,6 +569,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun updateWidgetsAndBrief(overrideSettings: AppSettings? = null) {
         runCatching {
+            com.usages.app.feature.widget.BentoGridWidget().updateAll(app)
             SingleAccountWidget().updateAll(app)
             MultiAccountWidget().updateAll(app)
         }

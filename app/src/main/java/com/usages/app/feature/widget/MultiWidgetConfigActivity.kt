@@ -88,7 +88,8 @@ class MultiWidgetConfigActivity : ComponentActivity() {
             runCatching {
                 val manager = GlanceAppWidgetManager(this@MultiWidgetConfigActivity)
                 val glanceId = manager.getGlanceIdBy(appWidgetId)
-                MultiAccountWidget().update(this@MultiWidgetConfigActivity, glanceId)
+                runCatching { MultiAccountWidget().update(this@MultiWidgetConfigActivity, glanceId) }
+                runCatching { BentoGridWidget().update(this@MultiWidgetConfigActivity, glanceId) }
             }
             val resultValue = Intent().putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, appWidgetId)
             setResult(RESULT_OK, resultValue)

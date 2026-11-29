@@ -19,6 +19,7 @@ class QuotaSyncWorker(
         val force = inputData.getBoolean(KEY_FORCE, false)
         return try {
             app.repository.refreshAll(force = force)
+            com.usages.app.feature.widget.BentoGridWidget().updateAll(applicationContext)
             SingleAccountWidget().updateAll(applicationContext)
             MultiAccountWidget().updateAll(applicationContext)
             val settings = app.repository.settingsFlow.first()
