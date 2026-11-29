@@ -126,7 +126,7 @@ class ProviderParsersTest {
             }
         """.trimIndent()
         val snap = provider.parseUsageResponse(account, sample)
-        assertEquals("Kimi Code (Advanced)", snap.planName)
+        assertEquals("Kimi Code (Allegro)", snap.planName)
         assertEquals(2, snap.windows.size)
         assertEquals("每周限额", snap.windows[0].label)
         assertEquals(26f, snap.windows[0].usedPercent, 0.01f)
@@ -134,6 +134,38 @@ class ProviderParsersTest {
         assertEquals("5 小时窗口", snap.windows[1].label)
         assertEquals(27f, snap.windows[1].usedPercent, 0.01f)
         assertNotNull(snap.windows[1].resetAtEpochMs)
+    }
+
+    @Test
+    fun parsesKimiCodeNewRatioPoolsResponse() {
+        val provider = KimiCodeProvider()
+        val account = AccountConfig("acc5b", ProviderType.KIMI_CODE, "Kimi", RoutePolicy.Direct, "k5b")
+        val sample = """
+            {
+              "user": { "membership": { "level": "LEVEL_BASIC" } },
+              "usages": {
+                "limit_5h": { "used_ratio": 0.15, "reset_time": "2026-11-29T05:00:00Z" },
+                "limit_7d": { "used_ratio": 0.42, "reset_time": "2026-12-05T00:00:00Z" },
+                "limit_month_total": { "used_ratio": 0.30, "reset_time": "2026-12-28T00:00:00Z" }
+              },
+              "limits": [
+                {
+                  "window": { "duration": 300, "timeUnit": "TIME_UNIT_MINUTE" },
+                  "detail": { "limit": "100", "used": "0", "remaining": "100", "resetTime": "2026-11-29T05:00:00Z" }
+                }
+              ]
+            }
+        """.trimIndent()
+        val snap = provider.parseUsageResponse(account, sample)
+        assertEquals("Kimi Code (Moderato)", snap.planName)
+        // Must have 5h + weekly + monthly without duplicating 5h from legacy limits[]
+        assertEquals(3, snap.windows.size)
+        assertEquals("5 小时窗口", snap.windows[0].label)
+        assertEquals(15f, snap.windows[0].usedPercent, 0.01f)
+        assertEquals("每周限额", snap.windows[1].label)
+        assertEquals(42f, snap.windows[1].usedPercent, 0.01f)
+        assertEquals("本月总额", snap.windows[2].label)
+        assertEquals(30f, snap.windows[2].usedPercent, 0.01f)
     }
 
     @Test
