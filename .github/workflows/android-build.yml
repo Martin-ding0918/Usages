@@ -18,6 +18,10 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          # 需要完整历史与 tags：Telegram 消息里的更新摘要按「上一个 tag 到 HEAD」
+          # 的提交生成，浅克隆拿不到。
+          fetch-depth: 0
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -128,6 +132,58 @@ jobs:
           echo "sha256=$SHA" >> "$GITHUB_OUTPUT"
           echo "size=$SIZE" >> "$GITHUB_OUTPUT"
 
+      # 更新摘要：优先 CHANGELOG.md 当前版本段落（若日后新增），否则回退到
+      # 「上一个 tag 到 HEAD」的提交标题，过滤 ci/docs/chore/test 噪声。
+      - name: Build changelog summary
+        if: github.event_name != 'pull_request' && steps.tgcheck.outputs.enabled == 'true' && steps.tgapk.outputs.usable == 'true'
+        id: changelog
+        run: |
+          OUT="$RUNNER_TEMP/telegram-changelog.txt"
+          : > "$OUT"
+
+          VER=$(grep -m1 'versionName =' app/build.gradle.kts | sed -E 's/.*"([^"]+)".*/\1/')
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+          if [ -f CHANGELOG.md ]; then
+            awk -v ver="$VER" '
+              $0 ~ "^## \\[" ver "\\]" { inside=1; next }
+              inside && /^## / { exit }
+              inside { print }
+            ' CHANGELOG.md | sed '/^[[:space:]]*$/d' > "$OUT.raw"
+            if [ -s "$OUT.raw" ]; then
+              echo "source=changelog" >> "$GITHUB_OUTPUT"
+              cp "$OUT.raw" "$OUT"
+            fi
+            rm -f "$OUT.raw"
+          fi
+
+          if [ ! -s "$OUT" ]; then
+            PREV=$(git tag --sort=-v:refname | grep -v "^${GITHUB_REF_NAME}$" | head -1)
+            if [ -n "$PREV" ]; then
+              git log "$PREV"..HEAD --no-merges --pretty='- %s' \
+                | grep -viE '^- (ci|docs|chore|test)(\(|:)' > "$OUT" || true
+              echo "source=commits:$PREV..HEAD" >> "$GITHUB_OUTPUT"
+            else
+              git log -10 --no-merges --pretty='- %s' > "$OUT"
+              echo "source=commits:last10" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+          if [ "$(wc -c < "$OUT")" -gt 2600 ]; then
+            head -c 2500 "$OUT" > "$OUT.cut"
+            printf '\n…（摘要过长，完整内容见 Release 说明）\n' >> "$OUT.cut"
+            mv "$OUT.cut" "$OUT"
+          fi
+
+          {
+            echo "text<<TGEOF"
+            cat "$OUT"
+            echo "TGEOF"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "== summary =="
+          cat "$OUT"
+
       - name: Send APK to Telegram
         if: github.event_name != 'pull_request' && steps.tgcheck.outputs.enabled == 'true' && steps.tgapk.outputs.usable == 'true'
         uses: appleboy/telegram-action@v1.1.2
@@ -136,10 +192,13 @@ jobs:
           token: ${{ secrets.TELEGRAM_TOKEN }}
           document: ${{ steps.tgapk.outputs.path }}
           message: |
-            Usages 构建完成
+            Usages v${{ steps.changelog.outputs.version }} 构建完成
             ${{ steps.tgapk.outputs.name }}
             大小 ${{ steps.tgapk.outputs.size }}
             SHA-256 ${{ steps.tgapk.outputs.sha256 }}
+
+            更新内容：
+            ${{ steps.changelog.outputs.text }}
 
       - name: Publish GitHub Release on Version Tag
         if: startsWith(github.ref, 'refs/tags/v')
