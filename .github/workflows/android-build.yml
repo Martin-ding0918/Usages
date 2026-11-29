@@ -93,6 +93,54 @@ jobs:
           path: dist-apks/*-release*.apk
           retention-days: 14
 
+      - name: Check Telegram configuration
+        if: github.event_name != 'pull_request'
+        id: tgcheck
+        env:
+          TG_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TG_TO: ${{ secrets.TELEGRAM_TO }}
+        run: |
+          if [ -n "$TG_TOKEN" ] && [ -n "$TG_TO" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::TELEGRAM_TOKEN / TELEGRAM_TO not configured; skipping APK delivery"
+          fi
+
+      # 只挑已签名的 release 包。若签名 secrets 缺失，产物是
+      # *-release-unsigned.apk，发到手机上装不了，这里直接跳过。
+      - name: Resolve signed APK for Telegram
+        if: github.event_name != 'pull_request' && steps.tgcheck.outputs.enabled == 'true'
+        id: tgapk
+        run: |
+          APK=$(ls dist-apks/Usages-*-release.apk 2>/dev/null | head -1)
+          if [ -z "$APK" ]; then
+            echo "usable=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::No signed release APK found (only unsigned); not sending to Telegram"
+            exit 0
+          fi
+          NAME=$(basename "$APK")
+          SHA=$(sha256sum "$APK" | cut -d' ' -f1)
+          SIZE=$(du -h "$APK" | cut -f1)
+          echo "usable=true" >> "$GITHUB_OUTPUT"
+          echo "path=$APK" >> "$GITHUB_OUTPUT"
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          echo "sha256=$SHA" >> "$GITHUB_OUTPUT"
+          echo "size=$SIZE" >> "$GITHUB_OUTPUT"
+
+      - name: Send APK to Telegram
+        if: github.event_name != 'pull_request' && steps.tgcheck.outputs.enabled == 'true' && steps.tgapk.outputs.usable == 'true'
+        uses: appleboy/telegram-action@v1.1.2
+        with:
+          to: ${{ secrets.TELEGRAM_TO }}
+          token: ${{ secrets.TELEGRAM_TOKEN }}
+          document: ${{ steps.tgapk.outputs.path }}
+          message: |
+            Usages 构建完成
+            ${{ steps.tgapk.outputs.name }}
+            大小 ${{ steps.tgapk.outputs.size }}
+            SHA-256 ${{ steps.tgapk.outputs.sha256 }}
+
       - name: Publish GitHub Release on Version Tag
         if: startsWith(github.ref, 'refs/tags/v')
         env:
