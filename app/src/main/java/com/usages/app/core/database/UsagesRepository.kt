@@ -123,18 +123,25 @@ class UsagesRepository(
     suspend fun importSubscriptionUrl(url: String, viaDefaultNode: Boolean): Result<Int> =
         withContext(Dispatchers.IO) {
             runCatching {
+                val cleanUrl = url.trim()
                 val bodyText = if (viaDefaultNode) {
                     val node = nodeDao.getDefault()?.toDomain()
                         ?: throw QuotaException.ProxyUnavailable("请先设置默认节点再通过节点拉取订阅")
                     proxyEngine.withProxy(node) { endpoint ->
                         val client = httpClientFactory.create(endpoint)
-                        fetchText(client, url)
+                        fetchText(client, cleanUrl)
                     }
                 } else {
                     val client = httpClientFactory.create(null)
-                    fetchText(client, url)
+                    fetchText(client, cleanUrl)
                 }
-                val count = importNodesFromText(bodyText, subscriptionUrl = url)
+                val trimmedBody = bodyText.trim()
+                if (trimmedBody.startsWith("<!doctype", ignoreCase = true) ||
+                    trimmedBody.startsWith("<html", ignoreCase = true)
+                ) {
+                    error("订阅返回了网页而非节点列表，请确认链接有效或开启「通过当前默认节点拉取」")
+                }
+                val count = importNodesFromText(bodyText, subscriptionUrl = cleanUrl)
                 if (count == 0) error("未在订阅内容中解析到有效节点")
                 count
             }
@@ -305,7 +312,10 @@ class UsagesRepository(
     // endregion
 
     private fun fetchText(client: okhttp3.OkHttpClient, url: String): String {
-        val req = Request.Builder().url(url).header("User-Agent", "UsagesAndroid/1.0").build()
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", "v2rayN/6.60")
+            .build()
         client.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) error("拉取订阅失败 (HTTP ${resp.code})")
             return resp.body?.string().orEmpty()

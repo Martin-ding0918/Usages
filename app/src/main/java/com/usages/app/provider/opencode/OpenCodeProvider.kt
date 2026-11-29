@@ -48,7 +48,13 @@ class OpenCodeProvider(
 
             client.newCall(reqBuilder.build()).execute().use { response ->
                 when (response.code) {
-                    401, 403 -> throw QuotaException.AuthExpired("OpenCode 凭证无效或已过期，请检查 Console API Key")
+                    401, 403 -> throw QuotaException.AuthExpired("OpenCode 凭证无效或已过期，请检查 API Key")
+                    404 -> {
+                        if (providerType == ProviderType.OPENCODE_ZEN && account.customEndpoint.isNullOrBlank()) {
+                            throw QuotaException.NetworkError("OpenCode 官方暂未开放 Zen 余额 API (HTTP 404)，如需查询请填写自定义接口 URL")
+                        }
+                        throw QuotaException.NetworkError("OpenCode 请求失败 (HTTP 404): $endpoint")
+                    }
                     !in 200..299 -> throw QuotaException.NetworkError("OpenCode 请求失败 (HTTP ${response.code})")
                 }
                 val body = response.body?.string().orEmpty()
@@ -64,17 +70,21 @@ class OpenCodeProvider(
         val root = runCatching { json.parseToJsonElement(rawJson).jsonObject }
             .getOrElse { throw QuotaException.ParseError("OpenCode 响应解析失败", it) }
 
-        val data = root["data"]?.jsonObject ?: root
-        val planName = data["plan"]?.jsonPrimitive?.contentOrNull
+        val data = root["usage"]?.jsonObject
+            ?: root["data"]?.jsonObject
+            ?: root
+        val planName = root["plan"]?.jsonPrimitive?.contentOrNull
+            ?: root["planType"]?.jsonPrimitive?.contentOrNull
+            ?: data["plan"]?.jsonPrimitive?.contentOrNull
             ?: data["tier"]?.jsonPrimitive?.contentOrNull
             ?: if (providerType == ProviderType.OPENCODE_GO) "OpenCode Go" else "OpenCode Zen"
 
         val windows = mutableListOf<QuotaWindow>()
-        data["five_hour"]?.jsonObject?.let { w ->
-            windows.add(parseWindow("5 小时窗口 (20%)", w))
+        (data["rolling"]?.jsonObject ?: data["five_hour"]?.jsonObject)?.let { w ->
+            windows.add(parseWindow("5 小时滚动窗口", w))
         }
         data["weekly"]?.jsonObject?.let { w ->
-            windows.add(parseWindow("本周限额 (50%)", w))
+            windows.add(parseWindow("本周限额", w))
         }
         data["monthly"]?.jsonObject?.let { w ->
             windows.add(parseWindow("本月总额", w))
@@ -91,7 +101,8 @@ class OpenCodeProvider(
             }
         }
 
-        val balance = data["balance"]?.jsonPrimitive?.doubleOrNull
+        val balance = root["balance"]?.jsonPrimitive?.doubleOrNull
+            ?: data["balance"]?.jsonPrimitive?.doubleOrNull
             ?: data["credits_remaining"]?.jsonPrimitive?.doubleOrNull
             ?: data["credits"]?.jsonObject?.get("remaining")?.jsonPrimitive?.doubleOrNull
         val credits = balance?.let { CreditBalance(remainingAmount = it, currency = "USD") }
@@ -108,14 +119,17 @@ class OpenCodeProvider(
     }
 
     private fun parseWindow(label: String, obj: JsonObject): QuotaWindow {
-        val usedPct = obj["used_percent"]?.jsonPrimitive?.floatOrNull
+        val usedPct = obj["percent"]?.jsonPrimitive?.floatOrNull
+            ?: obj["used_percent"]?.jsonPrimitive?.floatOrNull
             ?: obj["utilization"]?.jsonPrimitive?.floatOrNull?.let { if (it <= 1f) it * 100f else it }
             ?: run {
                 val used = obj["used"]?.jsonPrimitive?.doubleOrNull
                 val limit = obj["limit"]?.jsonPrimitive?.doubleOrNull
                 if (used != null && limit != null && limit > 0) ((used / limit) * 100.0).toFloat() else 0f
             }
-        val resetMs = parseEpochMs(obj["reset_at"] ?: obj["resetAt"])
+        val resetMs = parseEpochMs(
+            obj["resetsAt"] ?: obj["reset_at"] ?: obj["resetAt"] ?: obj["resetTime"]
+        )
         return QuotaWindow(
             label = label,
             usedPercent = usedPct.coerceIn(0f, 100f),
@@ -132,7 +146,7 @@ class OpenCodeProvider(
     }
 
     companion object {
-        const val DEFAULT_GO_ENDPOINT = "https://opencode.ai/api/console/go/usage"
-        const val DEFAULT_ZEN_ENDPOINT = "https://opencode.ai/api/console/zen/balance"
+        const val DEFAULT_GO_ENDPOINT = "https://opencode.ai/zen/go/v1/usage"
+        const val DEFAULT_ZEN_ENDPOINT = "https://opencode.ai/zen/v1/balance"
     }
 }

@@ -56,4 +56,70 @@ class NodeUriParserTest {
         assertEquals("LocalSocks", nodes[1].name)
         assertEquals("https://sub.example.com", nodes[0].subscriptionUrl)
     }
+
+    @Test
+    fun parsesUnencodedFragmentAndAutoEnablesUtlsForReality() {
+        val uri = "vless://11111111-2222-3333-4444-555555555555@34.70.14.34:443?security=reality&sni=www.google.com&pbk=pubKey123&type=tcp#[US] GCP Gemini | 节点 01"
+        val node = NodeUriParser.parseSingle(uri)
+        assertNotNull(node)
+        assertEquals("[US] GCP Gemini | 节点 01", node!!.name)
+        assertTrue(node.singBoxOutboundJson.contains("\"utls\""))
+        assertTrue(node.singBoxOutboundJson.contains("\"chrome\""))
+    }
+
+    @Test
+    fun parsesClashYamlBlockAndFlowSubscriptions() {
+        val yaml = """
+            port: 7890
+            proxies:
+              - name: "🇭🇰 香港 01"
+                type: vless
+                server: hk.example.com
+                port: 443
+                uuid: 11111111-2222-3333-4444-555555555555
+                tls: true
+                servername: www.cloudflare.com
+                reality-opts:
+                  public-key: pubKeyABC
+                  short-id: 1234
+              - {name: "JP Trojan", type: trojan, server: jp.example.com, port: 443, password: pass, sni: jp.example.com}
+              - {name: "SG SS", type: ss, server: sg.example.com, port: 8388, cipher: aes-256-gcm, password: sspwd}
+            proxy-groups:
+              - name: Proxy
+                type: select
+        """.trimIndent()
+        val nodes = NodeUriParser.parseBatch(yaml, subscriptionUrl = "https://clash.sub/yaml")
+        assertEquals(3, nodes.size)
+        assertEquals("🇭🇰 香港 01", nodes[0].name)
+        assertEquals("vless", nodes[0].protocol)
+        assertTrue(nodes[0].singBoxOutboundJson.contains("pubKeyABC"))
+        assertTrue(nodes[0].singBoxOutboundJson.contains("\"utls\""))
+        assertEquals("JP Trojan", nodes[1].name)
+        assertEquals("trojan", nodes[1].protocol)
+        assertEquals("SG SS", nodes[2].name)
+        assertEquals("ss", nodes[2].protocol)
+    }
+
+    @Test
+    fun parsesSingBoxJsonSubscription() {
+        val sbJson = """
+            {
+              "outbounds": [
+                {
+                  "type": "vless",
+                  "tag": "US-Reality",
+                  "server": "1.2.3.4",
+                  "server_port": 443,
+                  "uuid": "11111111-2222-3333-4444-555555555555"
+                },
+                { "type": "direct", "tag": "direct" }
+              ]
+            }
+        """.trimIndent()
+        val nodes = NodeUriParser.parseBatch(sbJson)
+        assertEquals(1, nodes.size)
+        assertEquals("US-Reality", nodes[0].name)
+        assertEquals("vless", nodes[0].protocol)
+        assertTrue(nodes[0].singBoxOutboundJson.contains("\"tag\":\"proxy\""))
+    }
 }

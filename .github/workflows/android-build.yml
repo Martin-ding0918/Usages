@@ -24,6 +24,21 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Download sing-box Android Core (v1.14.6)
+        run: |
+          SING_BOX_VERSION="1.14.6"
+          mkdir -p app/src/main/jniLibs/arm64-v8a app/src/main/jniLibs/armeabi-v7a /tmp/sing-box
+          curl -fSL "https://github.com/SagerNet/sing-box/releases/download/v${SING_BOX_VERSION}/sing-box-${SING_BOX_VERSION}-android-arm64.tar.gz" -o /tmp/sing-box/arm64.tar.gz
+          tar -xzf /tmp/sing-box/arm64.tar.gz -C /tmp/sing-box
+          cp "/tmp/sing-box/sing-box-${SING_BOX_VERSION}-android-arm64/sing-box" app/src/main/jniLibs/arm64-v8a/libsingbox.so
+          chmod +x app/src/main/jniLibs/arm64-v8a/libsingbox.so
+
+          curl -fSL "https://github.com/SagerNet/sing-box/releases/download/v${SING_BOX_VERSION}/sing-box-${SING_BOX_VERSION}-android-arm.tar.gz" -o /tmp/sing-box/arm.tar.gz
+          tar -xzf /tmp/sing-box/arm.tar.gz -C /tmp/sing-box
+          cp "/tmp/sing-box/sing-box-${SING_BOX_VERSION}-android-arm/sing-box" app/src/main/jniLibs/armeabi-v7a/libsingbox.so
+          chmod +x app/src/main/jniLibs/armeabi-v7a/libsingbox.so
+          ls -lh app/src/main/jniLibs/arm64-v8a/libsingbox.so app/src/main/jniLibs/armeabi-v7a/libsingbox.so
+
       - name: Run Unit Tests
         run: ./gradlew testDebugUnitTest
 

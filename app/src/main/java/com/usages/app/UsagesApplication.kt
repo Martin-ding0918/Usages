@@ -36,7 +36,7 @@ class UsagesApplication : Application() {
         val database = UsagesDatabase.create(this)
         val credentialStore = SecureCredentialStore(this)
         val httpClientFactory = HttpClientFactory()
-        proxyEngine = SingBoxLocalProxyEngine(scope = appScope)
+        proxyEngine = SingBoxLocalProxyEngine(scope = appScope, context = this)
 
         val providers = mapOf(
             ProviderType.KIMI_CODE to KimiCodeProvider(),

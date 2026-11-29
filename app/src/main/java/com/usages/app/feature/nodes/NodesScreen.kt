@@ -53,9 +53,9 @@ fun NodesScreen(
             ) {
                 Text(
                     text = if (libboxAvailable) {
-                        "进程内代理内核 (sing-box) 已就绪 · 仅本 App 生效，不抢占系统 VPN"
+                        "内置 sing-box 代理内核已就绪 · 仅本 App 生效，不抢占系统 VPN"
                     } else {
-                        "未内置 libbox.aar：当前原生支持 SOCKS5 / HTTP 节点；放入 app/libs/libbox.aar 后自动解锁 VLESS / Trojan / SS / Hysteria2"
+                        "未内置 sing-box 内核：当前原生支持 SOCKS5 / HTTP 节点；通过 GitHub Actions 编译将自动内置 sing-box 解锁 VLESS / VMess / Trojan / SS / Hysteria2"
                     },
                     style = MaterialTheme.typography.bodySmall,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
@@ -80,7 +80,7 @@ fun NodesScreen(
                         Text("尚未导入节点", style = MaterialTheme.typography.titleMedium)
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            text = "支持导入自己的独享节点 URI 或 Base64 订阅链接，仅用于 Antigravity 和 OpenCode 刷新",
+                            text = "支持节点 URI、Base64 / Clash YAML / sing-box JSON 订阅，仅用于 Antigravity 和 OpenCode 刷新",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -190,7 +190,7 @@ private fun ImportNodeDialog(
                     OutlinedTextField(
                         value = rawText,
                         onValueChange = { rawText = it },
-                        label = { Text("粘贴节点链接或 Base64") },
+                        label = { Text("粘贴节点链接 / Base64 / Clash YAML") },
                         supportingText = { Text("支持 vless / vmess / trojan / ss / hysteria2 / socks5 / http") },
                         minLines = 3,
                         maxLines = 6,
@@ -201,6 +201,7 @@ private fun ImportNodeDialog(
                         value = subUrl,
                         onValueChange = { subUrl = it },
                         label = { Text("订阅 URL") },
+                        supportingText = { Text("支持 Base64、Clash/Mihomo YAML 与 sing-box JSON 订阅") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )

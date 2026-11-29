@@ -10,3 +10,4 @@
 .cxx/
 *.jks
 *.keystore
+app/src/main/jniLibs/*/libsingbox.so
