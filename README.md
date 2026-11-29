@@ -20,8 +20,8 @@
 
 - 推送到 `main` 分支会自动执行单元测试、`lintVitalRelease`，并内置 `sing-box` 编译 `Debug` 与 `Release` APK（在 **Actions → Artifacts** 下载）。
 - 推送 `v*` 版本标签（例如 `git tag v1.1.0 && git push origin v1.1.0`）会自动创建 GitHub Release 并附带 APK。
-- 如需构建**已签名的正式版 Release APK**，在仓库 **Settings → Secrets and variables → Actions** 中配置以下 4 个 Secrets（未配置时自动降级为未签名 Release）：
-  - `RELEASE_KEYSTORE_BASE64`：`.jks` 签名证书的 Base64 字符串（`base64 -w 0 release.jks`）
-  - `RELEASE_KEYSTORE_PASSWORD`：Keystore 密码
-  - `RELEASE_KEY_ALIAS`：Key 别名
-  - `RELEASE_KEY_PASSWORD`：Key 密码
+- 如需构建**已签名的正式版 Release APK**，在仓库 **Settings → Secrets and variables → Actions** 中配置以下 4 个 Secrets（支持带或不带 `RELEASE_` 前缀，未配置时自动降级为未签名 Release）：
+  - `KEYSTORE_BASE64`（或 `RELEASE_KEYSTORE_BASE64`）：`.jks` 签名证书的 Base64 字符串（`base64 -w 0 release.jks`）
+  - `KEYSTORE_PASSWORD`（或 `RELEASE_KEYSTORE_PASSWORD`）：Keystore 密码
+  - `KEY_ALIAS`（或 `RELEASE_KEY_ALIAS`）：Key 别名
+  - `KEY_PASSWORD`（或 `RELEASE_KEY_PASSWORD`）：Key 密码
