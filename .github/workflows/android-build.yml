@@ -132,17 +132,22 @@ jobs:
           echo "sha256=$SHA" >> "$GITHUB_OUTPUT"
           echo "size=$SIZE" >> "$GITHUB_OUTPUT"
 
-      # 更新摘要：与 Release 说明共用同一份 CHANGELOG.md 提取逻辑（见下方
-      # Publish 步骤的 python3 片段），保证推给 Telegram 的内容与 Release 页面
-      # 一致。提取不到时回退到「上一个 tag 到 HEAD」的提交标题。
+      # 更新摘要：统一提取一次 CHANGELOG.md（提取不到时回退到提交记录），
+      # 供 Telegram 通知与 GitHub Release 共用。
       - name: Build changelog summary
-        if: github.event_name != 'pull_request' && steps.tgcheck.outputs.enabled == 'true' && steps.tgapk.outputs.usable == 'true'
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name != 'pull_request' && steps.tgcheck.outputs.enabled == 'true' && steps.tgapk.outputs.usable == 'true')
         id: changelog
         run: |
           OUT="$RUNNER_TEMP/telegram-changelog.txt"
+          RELEASE_NOTES="$RUNNER_TEMP/release-notes.md"
           : > "$OUT"
+          : > "$RELEASE_NOTES"
 
-          VER=$(grep -m1 'versionName =' app/build.gradle.kts | sed -E 's/.*"([^"]+)".*/\1/')
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          else
+            VER=$(grep -m1 'versionName =' app/build.gradle.kts | sed -E 's/.*"([^"]+)".*/\1/')
+          fi
           echo "version=$VER" >> "$GITHUB_OUTPUT"
 
           python3 - "$VER" > "$OUT" <<'PY'
@@ -182,6 +187,9 @@ jobs:
             echo "- 详见 CHANGELOG.md 或 Release 说明" > "$OUT"
             echo "source=placeholder" >> "$GITHUB_OUTPUT"
           fi
+
+          # 截断前先保留完整副本供 GitHub Release 复用，避免 Release 正文被 Telegram 长度限制截断
+          cp "$OUT" "$RELEASE_NOTES"
 
           if [ "$(wc -c < "$OUT")" -gt 2600 ]; then
             head -c 2500 "$OUT" > "$OUT.cut"
@@ -274,31 +282,22 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${GITHUB_REF_NAME}"
-          VER="${TAG#v}"
-          python3 - "$VER" > /tmp/release-notes.md <<'PY'
-          import re, sys
-          ver = sys.argv[1]
-          try:
-              text = open("CHANGELOG.md", encoding="utf-8").read()
-          except FileNotFoundError:
-              sys.exit(0)
-          pattern = re.compile(rf"^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)", re.M | re.S)
-          m = pattern.search(text)
-          if m:
-              body = m.group(1).strip()
-              body = re.sub(r"\n+---\s*$", "", body).strip()
-              print(body)
-          PY
+          NOTES=""
+          if [ -s "$RUNNER_TEMP/release-notes.md" ]; then
+            NOTES="$RUNNER_TEMP/release-notes.md"
+          elif [ -s "$RUNNER_TEMP/telegram-changelog.txt" ]; then
+            NOTES="$RUNNER_TEMP/telegram-changelog.txt"
+          fi
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist-apks/*.apk --clobber
-            if [ -s /tmp/release-notes.md ]; then
-              gh release edit "$TAG" --notes-file /tmp/release-notes.md
+            if [ -n "$NOTES" ]; then
+              gh release edit "$TAG" --notes-file "$NOTES"
             fi
-          elif [ -s /tmp/release-notes.md ]; then
+          elif [ -n "$NOTES" ]; then
             gh release create "$TAG" dist-apks/*.apk \
               --title "Usages ${TAG}" \
-              --notes-file /tmp/release-notes.md
+              --notes-file "$NOTES"
           else
             gh release create "$TAG" dist-apks/*.apk \
               --title "Usages ${TAG}" \
