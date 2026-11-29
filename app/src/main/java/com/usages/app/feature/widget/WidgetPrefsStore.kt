@@ -15,15 +15,18 @@ object WidgetPrefsStore {
 
     fun setAccountId(context: Context, appWidgetId: Int, accountId: String?) {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val editor = prefs.edit()
         if (accountId.isNullOrBlank()) {
-            prefs.edit().remove("$KEY_SINGLE_PREFIX$appWidgetId").apply()
+            editor.remove("$KEY_SINGLE_PREFIX$appWidgetId")
         } else {
-            prefs.edit().putString("$KEY_SINGLE_PREFIX$appWidgetId", accountId).apply()
+            editor.putString("$KEY_SINGLE_PREFIX$appWidgetId", accountId)
         }
+        editor.commit()
     }
 
     /**
-     * Returns the selected account IDs for a MultiAccountWidget, or null if all accounts should be shown.
+     * Returns the selected account IDs for a MultiAccountWidget / BentoGridWidget,
+     * or null if all accounts should be shown.
      */
     fun getMultiAccountIds(context: Context, appWidgetId: Int): Set<String>? {
         if (appWidgetId == 0) return null
@@ -34,11 +37,13 @@ object WidgetPrefsStore {
 
     fun setMultiAccountIds(context: Context, appWidgetId: Int, accountIds: Set<String>?) {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val editor = prefs.edit()
         if (accountIds.isNullOrEmpty()) {
-            prefs.edit().remove("$KEY_MULTI_PREFIX$appWidgetId").apply()
+            editor.remove("$KEY_MULTI_PREFIX$appWidgetId")
         } else {
-            prefs.edit().putStringSet("$KEY_MULTI_PREFIX$appWidgetId", accountIds.toSet()).apply()
+            editor.putStringSet("$KEY_MULTI_PREFIX$appWidgetId", accountIds.toSet())
         }
+        editor.commit()
     }
 
     fun remove(context: Context, appWidgetId: Int) {

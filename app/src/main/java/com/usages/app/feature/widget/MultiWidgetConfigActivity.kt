@@ -88,8 +88,30 @@ class MultiWidgetConfigActivity : ComponentActivity() {
             runCatching {
                 val manager = GlanceAppWidgetManager(this@MultiWidgetConfigActivity)
                 val glanceId = manager.getGlanceIdBy(appWidgetId)
-                runCatching { MultiAccountWidget().update(this@MultiWidgetConfigActivity, glanceId) }
-                runCatching { BentoGridWidget().update(this@MultiWidgetConfigActivity, glanceId) }
+                androidx.glance.appwidget.state.updateAppWidgetState(
+                    this@MultiWidgetConfigActivity,
+                    androidx.glance.state.PreferencesGlanceStateDefinition,
+                    glanceId
+                ) { prefs ->
+                    prefs.toMutablePreferences().apply {
+                        this[WidgetStateKeys.MULTI_ACCOUNT_IDS] = selectedIds.orEmpty()
+                        this[WidgetStateKeys.REVISION] = System.currentTimeMillis()
+                    }
+                }
+
+                // Only update the widget type that actually owns this appWidgetId
+                val providerClass = AppWidgetManager.getInstance(this@MultiWidgetConfigActivity)
+                    .getAppWidgetInfo(appWidgetId)?.provider?.className
+                when (providerClass) {
+                    BentoGridWidgetReceiver::class.java.name ->
+                        BentoGridWidget().update(this@MultiWidgetConfigActivity, glanceId)
+                    MultiAccountWidgetReceiver::class.java.name ->
+                        MultiAccountWidget().update(this@MultiWidgetConfigActivity, glanceId)
+                    SingleAccountWidgetReceiver::class.java.name ->
+                        SingleAccountWidget().update(this@MultiWidgetConfigActivity, glanceId)
+                    else ->
+                        MultiAccountWidget().update(this@MultiWidgetConfigActivity, glanceId)
+                }
             }
             val resultValue = Intent().putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, appWidgetId)
             setResult(RESULT_OK, resultValue)

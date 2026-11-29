@@ -98,7 +98,7 @@ jobs:
           retention-days: 14
 
       - name: Check Telegram configuration
-        if: github.event_name != 'pull_request'
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         id: tgcheck
         env:
           TG_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
@@ -114,7 +114,7 @@ jobs:
       # 只挑已签名的 release 包。若签名 secrets 缺失，产物是
       # *-release-unsigned.apk，发到手机上装不了，这里直接跳过。
       - name: Resolve signed APK for Telegram
-        if: github.event_name != 'pull_request' && steps.tgcheck.outputs.enabled == 'true'
+        if: (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') && steps.tgcheck.outputs.enabled == 'true'
         id: tgapk
         run: |
           APK=$(ls dist-apks/Usages-*-release.apk 2>/dev/null | head -1)
@@ -135,7 +135,7 @@ jobs:
       # 更新摘要：统一提取一次 CHANGELOG.md（提取不到时回退到提交记录），
       # 供 Telegram 通知与 GitHub Release 共用。
       - name: Build changelog summary
-        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name != 'pull_request' && steps.tgcheck.outputs.enabled == 'true' && steps.tgapk.outputs.usable == 'true')
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && steps.tgcheck.outputs.enabled == 'true' && steps.tgapk.outputs.usable == 'true')
         id: changelog
         run: |
           OUT="$RUNNER_TEMP/telegram-changelog.txt"
@@ -226,7 +226,7 @@ jobs:
       # 这里直接调 Telegram Bot API 的 sendDocument，caption 上限 1024 字符
       # （解析后计），超了就自动降级为「文件 + 单独一条摘要」。
       - name: Send APK with caption to Telegram
-        if: github.event_name != 'pull_request' && steps.tgcheck.outputs.enabled == 'true' && steps.tgapk.outputs.usable == 'true'
+        if: (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') && steps.tgcheck.outputs.enabled == 'true' && steps.tgapk.outputs.usable == 'true'
         env:
           TG_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TG_TO: ${{ secrets.TELEGRAM_TO }}

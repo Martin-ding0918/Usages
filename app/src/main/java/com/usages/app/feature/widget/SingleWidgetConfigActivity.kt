@@ -95,6 +95,16 @@ class SingleWidgetConfigActivity : ComponentActivity() {
             runCatching {
                 val manager = GlanceAppWidgetManager(this@SingleWidgetConfigActivity)
                 val glanceId = manager.getGlanceIdBy(appWidgetId)
+                androidx.glance.appwidget.state.updateAppWidgetState(
+                    this@SingleWidgetConfigActivity,
+                    androidx.glance.state.PreferencesGlanceStateDefinition,
+                    glanceId
+                ) { prefs ->
+                    prefs.toMutablePreferences().apply {
+                        this[WidgetStateKeys.SINGLE_ACCOUNT_ID] = accountId.orEmpty()
+                        this[WidgetStateKeys.REVISION] = System.currentTimeMillis()
+                    }
+                }
                 SingleAccountWidget().update(this@SingleWidgetConfigActivity, glanceId)
             }
             val resultValue = Intent().putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, appWidgetId)

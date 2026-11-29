@@ -3,9 +3,15 @@ package com.usages.app.feature.widget
 import android.content.Context
 import android.content.res.Configuration
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.glance.ColorFilter
 import androidx.glance.GlanceId
 import androidx.glance.GlanceModifier
@@ -25,7 +31,10 @@ import androidx.glance.appwidget.lazy.LazyColumn
 import androidx.glance.appwidget.lazy.items
 import androidx.glance.appwidget.provideContent
 import androidx.glance.background
+import androidx.glance.currentState
 import androidx.glance.layout.*
+import androidx.glance.state.GlanceStateDefinition
+import androidx.glance.state.PreferencesGlanceStateDefinition
 import androidx.glance.text.FontWeight
 import androidx.glance.text.Text
 import androidx.glance.text.TextStyle
@@ -41,6 +50,13 @@ import com.usages.app.core.model.ThemeMode
 import com.usages.app.core.util.QuotaFormatters
 import com.usages.app.worker.QuotaSyncWorker
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
+
+object WidgetStateKeys {
+    val SINGLE_ACCOUNT_ID = stringPreferencesKey("single_account_id")
+    val MULTI_ACCOUNT_IDS = stringSetPreferencesKey("multi_account_ids")
+    val REVISION = longPreferencesKey("state_revision")
+}
 
 private data class AppleWidgetPalette(
     val isDark: Boolean,
@@ -48,6 +64,7 @@ private data class AppleWidgetPalette(
     val tileBg: Color,
     val tileEmptyBg: Color,
     val title: Color,
+    val tileLabel: Color,
     val heroText: Color,
     val muted: Color,
     val iconTint: Color,
@@ -66,12 +83,6 @@ private data class AppleWidgetPalette(
             ProviderType.DEEPSEEK -> Color(0xFF4D6BFE)
         }
     }
-
-    fun quotaStatusColor(remainingPercent: Float): Color = when {
-        remainingPercent >= 50f -> healthy
-        remainingPercent >= 20f -> warning
-        else -> danger
-    }
 }
 
 private fun resolveAppleWidgetPalette(context: Context, settings: AppSettings): AppleWidgetPalette {
@@ -83,7 +94,6 @@ private fun resolveAppleWidgetPalette(context: Context, settings: AppSettings): 
         ThemeMode.DARK -> true
     }
     val shellAlpha = (settings.widgetBackgroundOpacity / 100f).coerceIn(0f, 1f)
-    // Keep Bento inner tiles softly legible even at medium transparency; fully clear at 0%
     val tileAlpha = if (shellAlpha <= 0.05f) 0.22f else (shellAlpha * 0.92f).coerceIn(0.35f, 0.96f)
 
     return if (isDark) {
@@ -93,9 +103,10 @@ private fun resolveAppleWidgetPalette(context: Context, settings: AppSettings): 
             tileBg = Color(0xFF232A32).copy(alpha = tileAlpha),
             tileEmptyBg = Color(0xFF1A2028).copy(alpha = tileAlpha * 0.7f),
             title = Color(0xFFF5F7FA),
+            tileLabel = Color(0xFFD6DEE8),
             heroText = Color(0xFFF8FAFC),
-            muted = Color(0xFF9BA5B4),
-            iconTint = Color(0xFFE5EAF2),
+            muted = Color(0xFFA8B3C2),
+            iconTint = Color(0xFFEEF2F7),
             accent = Color(0xFF38BDF8),
             track = Color(0xFF3D4652),
             healthy = Color(0xFF30D158),
@@ -109,6 +120,7 @@ private fun resolveAppleWidgetPalette(context: Context, settings: AppSettings): 
             tileBg = Color(0xFFFFFFFF).copy(alpha = tileAlpha),
             tileEmptyBg = Color(0xFFF6F8FB).copy(alpha = tileAlpha * 0.8f),
             title = Color(0xFF0F172A),
+            tileLabel = Color(0xFF334155),
             heroText = Color(0xFF0F172A),
             muted = Color(0xFF64748B),
             iconTint = Color(0xFF1E293B),
@@ -130,7 +142,6 @@ private fun brandIconRes(providerType: ProviderType): Int = when (providerType) 
 
 private fun conciseTileName(item: AccountWithQuota): String {
     val label = item.account.label.trim()
-    // If the user kept an email address (e.g. Google OAuth), show the cleaner platform name on tight 2x2 Bento tiles
     if (label.contains('@')) {
         return when (item.account.providerType) {
             ProviderType.ANTIGRAVITY -> "Antigravity"
@@ -160,27 +171,42 @@ class RefreshWidgetAction : ActionCallback {
 
 /**
  * 2x2 Apple Bento 4-tile widget displaying up to 4 accounts with brand icons,
- * bold metrics (percentage or balance), and rounded pill progress bars.
+ * crisp metrics (percentage or balance), and rounded pill progress bars.
  */
 class BentoGridWidget : GlanceAppWidget() {
+    override val stateDefinition: GlanceStateDefinition<*> = PreferencesGlanceStateDefinition
+
     override suspend fun provideGlance(context: Context, id: GlanceId) {
         val app = context.applicationContext as? UsagesApplication
-        val settings = runCatching { app?.repository?.settingsFlow?.first() }.getOrNull() ?: AppSettings()
-        val palette = resolveAppleWidgetPalette(context, settings)
-        val allAccounts = app?.repository?.getAccountsWithQuotaOnce().orEmpty()
+        val initialSettings = runCatching { app?.repository?.settingsFlow?.first() }.getOrNull() ?: AppSettings()
+        val initialAccounts = runCatching { app?.repository?.getAccountsWithQuotaOnce() }.getOrNull().orEmpty()
         val appWidgetId = runCatching {
             GlanceAppWidgetManager(context).getAppWidgetId(id)
         }.getOrDefault(0)
-        val selectedIds = WidgetPrefsStore.getMultiAccountIds(context, appWidgetId)
-        val items = (if (selectedIds.isNullOrEmpty()) {
-            allAccounts
-        } else {
-            allAccounts.filter { it.account.accountId in selectedIds }.ifEmpty { allAccounts }
-        }).take(4)
 
         provideContent {
+            val glancePrefs = currentState<Preferences>()
+            // Touch revision so explicit updateAppWidgetState always triggers recomposition
+            val revision = glancePrefs[WidgetStateKeys.REVISION] ?: 0L
+            val settings by (app?.repository?.settingsFlow ?: flowOf(initialSettings))
+                .collectAsState(initial = initialSettings)
+            val allAccounts by (app?.repository?.accountsWithQuotaFlow ?: flowOf(initialAccounts))
+                .collectAsState(initial = initialAccounts)
+
+            val selectedIds = if (glancePrefs.contains(WidgetStateKeys.MULTI_ACCOUNT_IDS)) {
+                glancePrefs[WidgetStateKeys.MULTI_ACCOUNT_IDS]?.takeIf { it.isNotEmpty() }
+            } else {
+                WidgetPrefsStore.getMultiAccountIds(context, appWidgetId)
+            }
+            val items = (if (selectedIds.isNullOrEmpty()) {
+                allAccounts
+            } else {
+                allAccounts.filter { it.account.accountId in selectedIds }.ifEmpty { allAccounts }
+            }).take(4)
+
+            val palette = resolveAppleWidgetPalette(context, settings)
             GlanceTheme {
-                BentoGridContent(items = items, palette = palette)
+                BentoGridContent(items = items, palette = palette, revision = revision)
             }
         }
     }
@@ -190,22 +216,36 @@ class BentoGridWidget : GlanceAppWidget() {
  * 2x2 Apple-style single account focus card.
  */
 class SingleAccountWidget : GlanceAppWidget() {
+    override val stateDefinition: GlanceStateDefinition<*> = PreferencesGlanceStateDefinition
+
     override suspend fun provideGlance(context: Context, id: GlanceId) {
         val app = context.applicationContext as? UsagesApplication
-        val settings = runCatching { app?.repository?.settingsFlow?.first() }.getOrNull() ?: AppSettings()
-        val palette = resolveAppleWidgetPalette(context, settings)
-        val allAccounts = app?.repository?.getAccountsWithQuotaOnce().orEmpty()
+        val initialSettings = runCatching { app?.repository?.settingsFlow?.first() }.getOrNull() ?: AppSettings()
+        val initialAccounts = runCatching { app?.repository?.getAccountsWithQuotaOnce() }.getOrNull().orEmpty()
         val appWidgetId = runCatching {
             GlanceAppWidgetManager(context).getAppWidgetId(id)
         }.getOrDefault(0)
-        val boundAccountId = WidgetPrefsStore.getAccountId(context, appWidgetId)
-        val item = boundAccountId?.let { targetId ->
-            allAccounts.firstOrNull { it.account.accountId == targetId }
-        } ?: allAccounts.firstOrNull()
 
         provideContent {
+            val glancePrefs = currentState<Preferences>()
+            val revision = glancePrefs[WidgetStateKeys.REVISION] ?: 0L
+            val settings by (app?.repository?.settingsFlow ?: flowOf(initialSettings))
+                .collectAsState(initial = initialSettings)
+            val allAccounts by (app?.repository?.accountsWithQuotaFlow ?: flowOf(initialAccounts))
+                .collectAsState(initial = initialAccounts)
+
+            val boundAccountId = if (glancePrefs.contains(WidgetStateKeys.SINGLE_ACCOUNT_ID)) {
+                glancePrefs[WidgetStateKeys.SINGLE_ACCOUNT_ID]?.takeIf { it.isNotBlank() }
+            } else {
+                WidgetPrefsStore.getAccountId(context, appWidgetId)
+            }
+            val item = boundAccountId?.let { targetId ->
+                allAccounts.firstOrNull { it.account.accountId == targetId }
+            } ?: allAccounts.firstOrNull()
+
+            val palette = resolveAppleWidgetPalette(context, settings)
             GlanceTheme {
-                SingleAccountContent(item = item, palette = palette)
+                SingleAccountContent(item = item, palette = palette, revision = revision)
             }
         }
     }
@@ -216,24 +256,38 @@ class SingleAccountWidget : GlanceAppWidget() {
  * countdowns, secondary window summaries, freshness badge, and one-tap refresh.
  */
 class MultiAccountWidget : GlanceAppWidget() {
+    override val stateDefinition: GlanceStateDefinition<*> = PreferencesGlanceStateDefinition
+
     override suspend fun provideGlance(context: Context, id: GlanceId) {
         val app = context.applicationContext as? UsagesApplication
-        val settings = runCatching { app?.repository?.settingsFlow?.first() }.getOrNull() ?: AppSettings()
-        val palette = resolveAppleWidgetPalette(context, settings)
-        val allAccounts = app?.repository?.getAccountsWithQuotaOnce().orEmpty()
+        val initialSettings = runCatching { app?.repository?.settingsFlow?.first() }.getOrNull() ?: AppSettings()
+        val initialAccounts = runCatching { app?.repository?.getAccountsWithQuotaOnce() }.getOrNull().orEmpty()
         val appWidgetId = runCatching {
             GlanceAppWidgetManager(context).getAppWidgetId(id)
         }.getOrDefault(0)
-        val selectedIds = WidgetPrefsStore.getMultiAccountIds(context, appWidgetId)
-        val items = if (selectedIds.isNullOrEmpty()) {
-            allAccounts
-        } else {
-            allAccounts.filter { it.account.accountId in selectedIds }.ifEmpty { allAccounts }
-        }
 
         provideContent {
+            val glancePrefs = currentState<Preferences>()
+            val revision = glancePrefs[WidgetStateKeys.REVISION] ?: 0L
+            val settings by (app?.repository?.settingsFlow ?: flowOf(initialSettings))
+                .collectAsState(initial = initialSettings)
+            val allAccounts by (app?.repository?.accountsWithQuotaFlow ?: flowOf(initialAccounts))
+                .collectAsState(initial = initialAccounts)
+
+            val selectedIds = if (glancePrefs.contains(WidgetStateKeys.MULTI_ACCOUNT_IDS)) {
+                glancePrefs[WidgetStateKeys.MULTI_ACCOUNT_IDS]?.takeIf { it.isNotEmpty() }
+            } else {
+                WidgetPrefsStore.getMultiAccountIds(context, appWidgetId)
+            }
+            val items = if (selectedIds.isNullOrEmpty()) {
+                allAccounts
+            } else {
+                allAccounts.filter { it.account.accountId in selectedIds }.ifEmpty { allAccounts }
+            }
+
+            val palette = resolveAppleWidgetPalette(context, settings)
             GlanceTheme {
-                MultiAccountContent(items = items, palette = palette)
+                MultiAccountContent(items = items, palette = palette, revision = revision)
             }
         }
     }
@@ -320,13 +374,17 @@ private fun ApplePillProgressBar(
 // region 1. 2x2 Apple Bento Four-Tile Widget
 
 @Composable
-private fun BentoGridContent(items: List<AccountWithQuota>, palette: AppleWidgetPalette) {
+private fun BentoGridContent(
+    items: List<AccountWithQuota>,
+    palette: AppleWidgetPalette,
+    @Suppress("UNUSED_PARAMETER") revision: Long
+) {
     Column(
         modifier = GlanceModifier
             .fillMaxSize()
             .cornerRadius(22.dp)
             .background(ColorProvider(palette.shellBg))
-            .padding(7.dp)
+            .padding(6.dp)
             .clickable(actionStartActivity<MainActivity>())
     ) {
         if (items.isEmpty()) {
@@ -349,16 +407,13 @@ private fun BentoGridContent(items: List<AccountWithQuota>, palette: AppleWidget
             val bottomLeft = items.getOrNull(2)
             val bottomRight = items.getOrNull(3)
 
-            // Top row
-            Row(
-                modifier = GlanceModifier.fillMaxWidth().defaultWeight()
-            ) {
+            Row(modifier = GlanceModifier.fillMaxWidth().defaultWeight()) {
                 BentoMiniTile(
                     item = topLeft,
                     palette = palette,
                     modifier = GlanceModifier.defaultWeight().fillMaxHeight()
                 )
-                Spacer(GlanceModifier.width(6.dp))
+                Spacer(GlanceModifier.width(5.dp))
                 BentoMiniTile(
                     item = topRight,
                     palette = palette,
@@ -366,18 +421,15 @@ private fun BentoGridContent(items: List<AccountWithQuota>, palette: AppleWidget
                 )
             }
 
-            Spacer(GlanceModifier.height(6.dp))
+            Spacer(GlanceModifier.height(5.dp))
 
-            // Bottom row
-            Row(
-                modifier = GlanceModifier.fillMaxWidth().defaultWeight()
-            ) {
+            Row(modifier = GlanceModifier.fillMaxWidth().defaultWeight()) {
                 BentoMiniTile(
                     item = bottomLeft,
                     palette = palette,
                     modifier = GlanceModifier.defaultWeight().fillMaxHeight()
                 )
-                Spacer(GlanceModifier.width(6.dp))
+                Spacer(GlanceModifier.width(5.dp))
                 BentoMiniTile(
                     item = bottomRight,
                     palette = palette,
@@ -404,7 +456,7 @@ private fun BentoMiniTile(
         ) {
             Text(
                 text = "+",
-                style = TextStyle(color = ColorProvider(palette.muted), fontSize = 16.sp)
+                style = TextStyle(color = ColorProvider(palette.muted), fontSize = 15.sp)
             )
         }
         return
@@ -418,22 +470,22 @@ private fun BentoMiniTile(
         modifier = modifier
             .cornerRadius(16.dp)
             .background(ColorProvider(palette.tileBg))
-            .padding(horizontal = 9.dp, vertical = 8.dp)
+            .padding(horizontal = 7.dp, vertical = 7.dp)
             .clickable(actionStartActivity<MainActivity>()),
         verticalAlignment = Alignment.Top
     ) {
-        // Brand icon + concise name
+        // Brand icon + high-contrast concise name
         Row(
             modifier = GlanceModifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            BrandIcon(providerType = item.account.providerType, palette = palette, sizeDp = 13)
-            Spacer(GlanceModifier.width(4.dp))
+            BrandIcon(providerType = item.account.providerType, palette = palette, sizeDp = 12)
+            Spacer(GlanceModifier.width(3.dp))
             Text(
                 text = conciseTileName(item),
                 style = TextStyle(
-                    color = ColorProvider(palette.muted),
-                    fontSize = 11.sp,
+                    color = ColorProvider(palette.tileLabel),
+                    fontSize = 10.sp,
                     fontWeight = FontWeight.Medium
                 ),
                 maxLines = 1,
@@ -451,8 +503,8 @@ private fun BentoMiniTile(
                     text = "${remaining.toInt()}%",
                     style = TextStyle(
                         color = ColorProvider(palette.heroText),
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.Bold
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Medium
                     ),
                     maxLines = 1
                 )
@@ -471,24 +523,31 @@ private fun BentoMiniTile(
                 } else {
                     palette.danger
                 }
+                val balanceSp = when {
+                    amountText.length <= 5 -> 15.sp
+                    amountText.length == 6 -> 14.sp
+                    amountText.length == 7 -> 12.sp
+                    else -> 11.sp
+                }
                 Text(
                     text = amountText,
                     style = TextStyle(
                         color = ColorProvider(textColor),
-                        fontSize = if (amountText.length >= 7) 15.sp else 17.sp,
-                        fontWeight = FontWeight.Bold
+                        fontSize = balanceSp,
+                        fontWeight = FontWeight.Medium
                     ),
                     maxLines = 1
                 )
-                Spacer(GlanceModifier.height(4.dp))
+                // Match horizontal baseline with sibling percentage tiles (5dp gap + 4dp bar)
+                Spacer(GlanceModifier.height(9.dp))
             }
             else -> {
                 Text(
                     text = "--",
                     style = TextStyle(
                         color = ColorProvider(palette.muted),
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.Bold
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Medium
                     ),
                     maxLines = 1
                 )
@@ -509,7 +568,11 @@ private fun BentoMiniTile(
 // region 2. 2x2 Apple Single Account Focus Card
 
 @Composable
-private fun SingleAccountContent(item: AccountWithQuota?, palette: AppleWidgetPalette) {
+private fun SingleAccountContent(
+    item: AccountWithQuota?,
+    palette: AppleWidgetPalette,
+    @Suppress("UNUSED_PARAMETER") revision: Long
+) {
     val nowMs = System.currentTimeMillis()
     val freshness = item?.updatedAtEpochMs?.let { QuotaFormatters.formatCompactAgo(it, nowMs) }
 
@@ -600,7 +663,7 @@ private fun SingleAccountContent(item: AccountWithQuota?, palette: AppleWidgetPa
                             text = "${remaining.toInt()}%",
                             style = TextStyle(
                                 color = ColorProvider(palette.heroText),
-                                fontSize = 26.sp,
+                                fontSize = 24.sp,
                                 fontWeight = FontWeight.Bold
                             ),
                             maxLines = 1
@@ -634,7 +697,7 @@ private fun SingleAccountContent(item: AccountWithQuota?, palette: AppleWidgetPa
                             text = QuotaFormatters.formatCreditAmount(credits.remainingAmount, credits.currency),
                             style = TextStyle(
                                 color = ColorProvider(balanceColor),
-                                fontSize = 24.sp,
+                                fontSize = 22.sp,
                                 fontWeight = FontWeight.Bold
                             ),
                             maxLines = 1
@@ -691,7 +754,7 @@ private fun SingleWidgetWindowRow(
             Text(
                 text = tag,
                 style = TextStyle(
-                    color = ColorProvider(palette.muted),
+                    color = ColorProvider(palette.tileLabel),
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Medium
                 ),
@@ -723,7 +786,11 @@ private fun SingleWidgetWindowRow(
 // region 3. 4x2 Apple Bento Wide Multi-Account Widget
 
 @Composable
-private fun MultiAccountContent(items: List<AccountWithQuota>, palette: AppleWidgetPalette) {
+private fun MultiAccountContent(
+    items: List<AccountWithQuota>,
+    palette: AppleWidgetPalette,
+    @Suppress("UNUSED_PARAMETER") revision: Long
+) {
     val nowMs = System.currentTimeMillis()
     val latestUpdated = items.mapNotNull { it.updatedAtEpochMs }.maxOrNull()
     val freshness = latestUpdated?.let { QuotaFormatters.formatCompactAgo(it, nowMs) }
@@ -751,7 +818,6 @@ private fun MultiAccountContent(items: List<AccountWithQuota>, palette: AppleWid
                 )
             }
         } else {
-            // Subtle Apple-style micro status header
             Row(
                 modifier = GlanceModifier
                     .fillMaxWidth()
@@ -784,11 +850,8 @@ private fun MultiAccountContent(items: List<AccountWithQuota>, palette: AppleWid
 
             val rows = items.chunked(2)
             if (rows.size <= 2) {
-                // Static concentric 2-row grid fills height evenly with zero scrolling overhead
                 rows.forEachIndexed { rowIdx, pair ->
-                    Row(
-                        modifier = GlanceModifier.fillMaxWidth().defaultWeight()
-                    ) {
+                    Row(modifier = GlanceModifier.fillMaxWidth().defaultWeight()) {
                         BentoWideTile(
                             item = pair[0],
                             nowMs = nowMs,
@@ -812,7 +875,6 @@ private fun MultiAccountContent(items: List<AccountWithQuota>, palette: AppleWid
                     }
                 }
             } else {
-                // Scrollable 2-column Bento grid when user has > 4 accounts
                 LazyColumn(modifier = GlanceModifier.fillMaxSize()) {
                     items(rows) { pair ->
                         Row(
@@ -867,7 +929,6 @@ private fun BentoWideTile(
             .clickable(actionStartActivity<MainActivity>()),
         verticalAlignment = Alignment.Top
     ) {
-        // Row 1: Brand icon + label + compact reset countdown
         Row(
             modifier = GlanceModifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically
@@ -877,7 +938,7 @@ private fun BentoWideTile(
             Text(
                 text = conciseTileName(item),
                 style = TextStyle(
-                    color = ColorProvider(palette.muted),
+                    color = ColorProvider(palette.tileLabel),
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Medium
                 ),
@@ -910,8 +971,8 @@ private fun BentoWideTile(
                         text = "${remaining.toInt()}%",
                         style = TextStyle(
                             color = ColorProvider(palette.heroText),
-                            fontSize = 18.sp,
-                            fontWeight = FontWeight.Bold
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.Medium
                         ),
                         maxLines = 1,
                         modifier = GlanceModifier.defaultWeight()
@@ -947,8 +1008,8 @@ private fun BentoWideTile(
                         text = QuotaFormatters.formatCreditAmount(credits.remainingAmount, credits.currency),
                         style = TextStyle(
                             color = ColorProvider(textColor),
-                            fontSize = 17.sp,
-                            fontWeight = FontWeight.Bold
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Medium
                         ),
                         maxLines = 1,
                         modifier = GlanceModifier.defaultWeight()
@@ -968,8 +1029,8 @@ private fun BentoWideTile(
                     text = "--",
                     style = TextStyle(
                         color = ColorProvider(palette.muted),
-                        fontSize = 17.sp,
-                        fontWeight = FontWeight.Bold
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Medium
                     ),
                     maxLines = 1
                 )
