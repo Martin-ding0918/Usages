@@ -168,10 +168,19 @@ jobs:
               git log "$PREV"..HEAD --no-merges --pretty='- %s' \
                 | grep -viE '^- (ci|docs|chore|test)(\(|:)' > "$OUT" || true
               echo "source=commits:$PREV..HEAD" >> "$GITHUB_OUTPUT"
-            else
+            fi
+            # 上一个 tag 之后全是 ci/docs 提交时，上面会过滤成空；再退一步取
+            # 最近 10 条（保留 ci 之类，总比空着强），避免消息里「更新内容：」后面空白。
+            if [ ! -s "$OUT" ]; then
               git log -10 --no-merges --pretty='- %s' > "$OUT"
               echo "source=commits:last10" >> "$GITHUB_OUTPUT"
             fi
+          fi
+
+          # 极端情况（空仓库等）仍为空时给个明确占位，避免出现空的「更新内容：」
+          if [ ! -s "$OUT" ]; then
+            echo "- 详见 CHANGELOG.md 或 Release 说明" > "$OUT"
+            echo "source=placeholder" >> "$GITHUB_OUTPUT"
           fi
 
           if [ "$(wc -c < "$OUT")" -gt 2600 ]; then
