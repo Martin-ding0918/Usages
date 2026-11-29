@@ -12,8 +12,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.ExpandLess
-import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.*
@@ -137,8 +135,6 @@ private fun AccountQuotaCard(
     onRefresh: () -> Unit,
     onDelete: () -> Unit
 ) {
-    var expandModels by remember { mutableStateOf(false) }
-
     ElevatedCard(modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(16.dp)) {
             Row(
@@ -149,7 +145,9 @@ private fun AccountQuotaCard(
                     Text(
                         text = item.account.label,
                         style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                     )
                     Spacer(Modifier.height(2.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -165,7 +163,9 @@ private fun AccountQuotaCard(
                         Text(
                             text = routeBadge,
                             style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                         )
                     }
                 }
@@ -202,44 +202,6 @@ private fun AccountQuotaCard(
                     )
                     Spacer(Modifier.height(6.dp))
                 }
-
-                if (snapshot.modelQuotas.isNotEmpty()) {
-                    val displayed = if (expandModels) snapshot.modelQuotas else snapshot.modelQuotas.take(3)
-                    displayed.forEach { mq ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = mq.modelName,
-                                style = MaterialTheme.typography.bodySmall,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Text(
-                                text = "剩 ${mq.remainingPercent.toInt()}%",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = remainingColor(mq.remainingPercent)
-                            )
-                        }
-                        LinearProgressIndicator(
-                            progress = { (mq.remainingPercent / 100f).coerceIn(0f, 1f) },
-                            modifier = Modifier.fillMaxWidth().height(5.dp),
-                            color = remainingColor(mq.remainingPercent)
-                        )
-                    }
-                    if (snapshot.modelQuotas.size > 3) {
-                        TextButton(
-                            onClick = { expandModels = !expandModels },
-                            contentPadding = PaddingValues(0.dp)
-                        ) {
-                            Text(if (expandModels) "收起模型列表" else "展开全部 ${snapshot.modelQuotas.size} 个模型")
-                            Icon(
-                                if (expandModels) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                                contentDescription = null
-                            )
-                        }
-                    }
-                }
             } else if (item.lastError == null) {
                 Spacer(Modifier.height(8.dp))
                 Text(
@@ -268,14 +230,22 @@ private fun QuotaWindowBar(window: QuotaWindow) {
     Column(modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(text = window.label, style = MaterialTheme.typography.bodySmall)
+            Text(
+                text = window.label,
+                style = MaterialTheme.typography.bodySmall,
+                maxLines = 1,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Spacer(Modifier.width(8.dp))
             val resetText = window.resetAtEpochMs?.let { " · ${formatCountdown(it)}" }.orEmpty()
             Text(
                 text = "剩 ${remaining.toInt()}%$resetText",
                 style = MaterialTheme.typography.labelMedium,
-                color = barColor
+                color = barColor,
+                maxLines = 1
             )
         }
         Spacer(Modifier.height(4.dp))
@@ -598,9 +568,14 @@ private fun remainingColor(remainingPercent: Float): Color = when {
 
 private fun formatCountdown(resetAtEpochMs: Long): String {
     val diffMin = max(0L, (resetAtEpochMs - System.currentTimeMillis()) / 60_000L)
-    val hours = diffMin / 60
+    val days = diffMin / (60 * 24)
+    val hours = (diffMin % (60 * 24)) / 60
     val mins = diffMin % 60
-    return if (hours > 0) "${hours}h ${mins}m 后重置" else "${mins}m 后重置"
+    return when {
+        days > 0 -> "${days}d ${hours}h 后重置"
+        hours > 0 -> "${hours}h ${mins}m 后重置"
+        else -> "${mins}m 后重置"
+    }
 }
 
 private fun formatRelativeAgo(updatedAtMs: Long): String {

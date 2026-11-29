@@ -194,4 +194,68 @@ class ProviderParsersTest {
             active.close()
         }
     }
+
+    @Test
+    fun parsesAntigravityQuotaSummary5hAndWeeklyWindows() {
+        val provider = AntigravityProvider()
+        val account = AccountConfig("acc6", ProviderType.ANTIGRAVITY, "AG Pro", RoutePolicy.DefaultNode, "k6")
+        val nowMs = java.time.Instant.parse("2026-11-29T00:00:00Z").toEpochMilli()
+        val sample = """
+            {
+              "groups": [
+                {
+                  "displayName": "Gemini Models",
+                  "buckets": [
+                    {
+                      "bucketId": "gemini-5h",
+                      "window": "5h",
+                      "remainingFraction": 0.78,
+                      "resetTime": "2026-11-29T02:34:00Z",
+                      "description": "You have used some of your 5-hour limit."
+                    },
+                    {
+                      "bucketId": "gemini-weekly",
+                      "window": "weekly",
+                      "remainingFraction": 0.65,
+                      "resetTime": "2026-12-04T00:00:00Z"
+                    }
+                  ]
+                },
+                {
+                  "displayName": "Claude and GPT models",
+                  "buckets": [
+                    {
+                      "bucketId": "3p-5h",
+                      "window": "5h",
+                      "remainingFraction": 1.0,
+                      "resetTime": "2026-11-29T05:00:00Z"
+                    },
+                    {
+                      "bucketId": "3p-weekly",
+                      "window": "weekly",
+                      "remainingFraction": 0.90,
+                      "resetTime": "2026-12-05T12:00:00Z"
+                    }
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val snap = provider.parseQuotaSummaryResponse(account, sample, fallbackPlanName = "Google AI Pro", nowMs = nowMs)
+        assertNotNull(snap)
+        assertEquals("Google AI Pro", snap!!.planName)
+        assertEquals(4, snap.windows.size)
+        assertEquals("Gemini · 5 小时窗口", snap.windows[0].label)
+        assertEquals(22f, snap.windows[0].usedPercent, 0.1f)
+        assertNotNull(snap.windows[0].resetAtEpochMs)
+        assertEquals("Gemini · 周限额", snap.windows[1].label)
+        assertEquals(35f, snap.windows[1].usedPercent, 0.1f)
+        assertNotNull(snap.windows[1].resetAtEpochMs)
+        // Untouched full 3p-5h bucket hides synthetic reset countdown
+        assertEquals("Claude/GPT · 5 小时窗口", snap.windows[2].label)
+        assertNull(snap.windows[2].resetAtEpochMs)
+        assertEquals("Claude/GPT · 周限额", snap.windows[3].label)
+        assertNotNull(snap.windows[3].resetAtEpochMs)
+    }
 }

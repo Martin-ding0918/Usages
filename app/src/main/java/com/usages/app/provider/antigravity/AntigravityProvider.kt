@@ -67,49 +67,148 @@ class AntigravityProvider : QuotaProvider {
                 "{}"
             }
 
-            var lastError: Throwable? = null
-            for (endpoint in endpoints) {
-                val request = Request.Builder()
-                    .url(endpoint)
-                    .post(requestBodyJson.toRequestBody("application/json".toMediaType()))
-                    .header("Authorization", "Bearer $accessToken")
-                    .header("Accept", "application/json")
-                    .header("User-Agent", userAgent)
-                    .header("X-Goog-Api-Client", DEFAULT_API_CLIENT)
-                    .build()
+            // If user specified a custom endpoint, call it directly
+            val customEndpoint = account.customEndpoint?.takeIf { it.isNotBlank() }
+            if (customEndpoint != null) {
+                return@runCatching querySingleEndpoint(
+                    endpoint = customEndpoint,
+                    requestBodyJson = requestBodyJson,
+                    accessToken = accessToken,
+                    userAgent = userAgent,
+                    account = account,
+                    fallbackPlanName = codeAssist?.tierName,
+                    client = client
+                )
+            }
 
+            // 1. Prefer retrieveUserQuotaSummary which returns explicit 5h + weekly quota buckets
+            val summarySnap = tryFetchQuotaSummary(
+                requestBodyJson = requestBodyJson,
+                accessToken = accessToken,
+                userAgent = userAgent,
+                account = account,
+                fallbackPlanName = codeAssist?.tierName,
+                client = client
+            )
+
+            val hasGeminiWindow = summarySnap?.windows?.any {
+                it.label.contains("Gemini", ignoreCase = true)
+            } == true
+
+            if (summarySnap != null && summarySnap.windows.isNotEmpty() && hasGeminiWindow) {
+                return@runCatching summarySnap
+            }
+
+            // 2. Fallback (or supplement missing Gemini group) via fetchAvailableModels
+            var lastError: Throwable? = null
+            for (endpoint in DEFAULT_QUOTA_ENDPOINTS) {
                 try {
-                    client.newCall(request).execute().use { response ->
-                        val body = response.body?.string().orEmpty()
-                        when (response.code) {
-                            in 200..299 -> {
-                                return@runCatching parseQuotaResponse(
-                                    account = account,
-                                    rawJson = body,
-                                    fallbackPlanName = codeAssist?.tierName
-                                )
-                            }
-                            401 -> throw QuotaException.AuthExpired("Antigravity 凭证无效或已失效 (HTTP 401)，请重新登录或导出凭证")
-                            403 -> {
-                                lastError = QuotaException.AuthExpired("Antigravity 无权限访问该端点 (HTTP 403)")
-                            }
-                            else -> {
-                                lastError = QuotaException.NetworkError("Antigravity 请求失败 (HTTP ${response.code})")
+                    val modelsSnap = querySingleEndpoint(
+                        endpoint = endpoint,
+                        requestBodyJson = requestBodyJson,
+                        accessToken = accessToken,
+                        userAgent = userAgent,
+                        account = account,
+                        fallbackPlanName = codeAssist?.tierName,
+                        client = client
+                    )
+                    if (summarySnap != null && summarySnap.windows.isNotEmpty()) {
+                        val extraGemini = modelsSnap.windows.filter { w ->
+                            summarySnap.windows.none { existing ->
+                                existing.label.equals(w.label, ignoreCase = true)
                             }
                         }
+                        return@runCatching summarySnap.copy(
+                            windows = extraGemini + summarySnap.windows,
+                            modelQuotas = modelsSnap.modelQuotas
+                        )
                     }
+                    return@runCatching modelsSnap
                 } catch (e: QuotaException.AuthExpired) {
-                    if (endpoints.size == 1 || e.message?.contains("401") == true) throw e
+                    if (e.message?.contains("401") == true) throw e
                     lastError = e
                 } catch (e: Exception) {
                     lastError = e
                 }
             }
 
+            if (summarySnap != null && summarySnap.windows.isNotEmpty()) {
+                return@runCatching summarySnap
+            }
+
             throw lastError ?: QuotaException.NetworkError("Antigravity 所有配额端点均不可用")
         }.recoverCatching { err ->
             if (err is QuotaException) throw err
             throw QuotaException.NetworkError("Antigravity 节点连接失败: ${err.message}", err)
+        }
+    }
+
+    private fun tryFetchQuotaSummary(
+        requestBodyJson: String,
+        accessToken: String,
+        userAgent: String,
+        account: AccountConfig,
+        fallbackPlanName: String?,
+        client: OkHttpClient
+    ): ProviderQuotaSnapshot? {
+        for (base in DEFAULT_BASE_HOSTS) {
+            val req = Request.Builder()
+                .url("$base/v1internal:retrieveUserQuotaSummary")
+                .post(requestBodyJson.toRequestBody("application/json".toMediaType()))
+                .header("Authorization", "Bearer $accessToken")
+                .header("Accept", "application/json")
+                .header("User-Agent", userAgent)
+                .header("X-Goog-Api-Client", DEFAULT_API_CLIENT)
+                .build()
+
+            val snap = runCatching {
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use null
+                    val body = resp.body?.string().orEmpty()
+                    parseQuotaSummaryResponse(account, body, fallbackPlanName)
+                }
+            }.getOrNull()
+
+            if (snap != null && snap.windows.isNotEmpty()) {
+                return snap
+            }
+        }
+        return null
+    }
+
+    private fun querySingleEndpoint(
+        endpoint: String,
+        requestBodyJson: String,
+        accessToken: String,
+        userAgent: String,
+        account: AccountConfig,
+        fallbackPlanName: String?,
+        client: OkHttpClient
+    ): ProviderQuotaSnapshot {
+        val request = Request.Builder()
+            .url(endpoint)
+            .post(requestBodyJson.toRequestBody("application/json".toMediaType()))
+            .header("Authorization", "Bearer $accessToken")
+            .header("Accept", "application/json")
+            .header("User-Agent", userAgent)
+            .header("X-Goog-Api-Client", DEFAULT_API_CLIENT)
+            .build()
+
+        client.newCall(request).execute().use { response ->
+            val body = response.body?.string().orEmpty()
+            return when (response.code) {
+                in 200..299 -> {
+                    if (endpoint.contains("retrieveUserQuotaSummary", ignoreCase = true)) {
+                        parseQuotaSummaryResponse(account, body, fallbackPlanName)
+                            ?: parseQuotaResponse(account, body, fallbackPlanName)
+                    } else {
+                        parseQuotaResponse(account, body, fallbackPlanName)
+                    }
+                }
+                401 -> throw QuotaException.AuthExpired("Antigravity 凭证无效或已失效 (HTTP 401)，请重新登录或导出凭证")
+                403 -> throw QuotaException.AuthExpired("Antigravity 无权限访问该端点 (HTTP 403)")
+                else -> throw QuotaException.NetworkError("Antigravity 请求失败 (HTTP ${response.code})")
+            }
         }
     }
 
@@ -340,6 +439,130 @@ class AntigravityProvider : QuotaProvider {
         return null
     }
 
+    internal fun parseQuotaSummaryResponse(
+        account: AccountConfig,
+        rawJson: String,
+        fallbackPlanName: String? = null,
+        nowMs: Long = System.currentTimeMillis()
+    ): ProviderQuotaSnapshot? {
+        val root = runCatching { json.parseToJsonElement(rawJson).jsonObject }.getOrNull() ?: return null
+        val windows = mutableListOf<QuotaWindow>()
+
+        fun appendBucket(groupDisplayName: String?, bObj: JsonObject) {
+            val bucketId = (bObj["bucketId"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+            val windowHint = (bObj["window"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+            val bucketDisplay = (bObj["displayName"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+            val description = (bObj["description"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+            val disabled = (bObj["disabled"] as? JsonPrimitive)?.booleanOrNull == true
+            val isExhausted = (bObj["isExhausted"] as? JsonPrimitive)?.booleanOrNull == true
+
+            val rawFrac = (bObj["remainingFraction"] as? JsonPrimitive)?.floatOrNull
+                ?: (bObj["remaining_fraction"] as? JsonPrimitive)?.floatOrNull
+                ?: if (isExhausted) 0f else null
+            val remainingFrac = rawFrac ?: return
+
+            val rawResetMs = parseEpochMs(bObj["resetTime"] ?: bObj["reset_time"] ?: bObj["resetAt"])
+            val isWeekly = windowHint.contains("week", ignoreCase = true) ||
+                bucketId.contains("weekly", ignoreCase = true) ||
+                bucketDisplay.contains("weekly", ignoreCase = true)
+            val isFiveHour = windowHint.contains("5h", ignoreCase = true) ||
+                bucketId.contains("5h", ignoreCase = true) ||
+                bucketDisplay.contains("5-hour", ignoreCase = true)
+
+            // Untouched full buckets return a synthetic resetTime ≈ now + full window; hide that fake countdown
+            val effectiveResetMs = if (rawResetMs != null && remainingFrac >= 0.999f && description.isBlank()) {
+                val deltaMs = rawResetMs - nowMs
+                val fiveHourMs = 5L * 3600_000L
+                val weekMs = 7L * 24L * 3600_000L
+                val isSynthetic5h = isFiveHour && kotlin.math.abs(deltaMs - fiveHourMs) <= 90_000L
+                val isSyntheticWeek = isWeekly && kotlin.math.abs(deltaMs - weekMs) <= 120_000L
+                if (isSynthetic5h || isSyntheticWeek) null else rawResetMs
+            } else {
+                rawResetMs
+            }
+
+            // Skip disabled full 5h bucket when weekly is exhausted to avoid misleading 100%
+            if (disabled && remainingFrac >= 0.999f) return
+
+            val groupLabel = normalizeGroupLabel(groupDisplayName, bucketId)
+            val periodLabel = when {
+                isFiveHour -> "5 小时窗口"
+                isWeekly -> "周限额"
+                bucketDisplay.isNotBlank() -> bucketDisplay
+                else -> "周期限额"
+            }
+            val finalLabel = if (groupLabel.isNotBlank()) "$groupLabel · $periodLabel" else periodLabel
+            val usedPercent = ((1f - remainingFrac) * 100f).coerceIn(0f, 100f)
+
+            windows.add(
+                QuotaWindow(
+                    label = finalLabel,
+                    usedPercent = usedPercent,
+                    resetAtEpochMs = effectiveResetMs
+                )
+            )
+        }
+
+        val groups = root["groups"] as? JsonArray
+        if (groups != null) {
+            for (gElem in groups) {
+                val gObj = gElem as? JsonObject ?: continue
+                val gName = (gObj["displayName"] as? JsonPrimitive)?.contentOrNull
+                    ?: (gObj["groupId"] as? JsonPrimitive)?.contentOrNull
+                val buckets = gObj["buckets"] as? JsonArray ?: continue
+                for (bElem in buckets) {
+                    val bObj = bElem as? JsonObject ?: continue
+                    appendBucket(gName, bObj)
+                }
+            }
+        }
+
+        if (windows.isEmpty()) {
+            (root["buckets"] as? JsonArray)?.forEach { bElem ->
+                val bObj = bElem as? JsonObject ?: return@forEach
+                appendBucket(null, bObj)
+            }
+        }
+
+        if (windows.isEmpty()) return null
+
+        val planName = (root["planName"] as? JsonPrimitive)?.contentOrNull
+            ?: (root["tier"] as? JsonPrimitive)?.contentOrNull
+            ?: fallbackPlanName?.takeIf { it.isNotBlank() }
+            ?: "Antigravity"
+
+        val creditsRemaining = (root["aiCredits"] as? JsonObject)?.get("remaining")?.let { it as? JsonPrimitive }?.doubleOrNull
+            ?: (root["creditsRemaining"] as? JsonPrimitive)?.doubleOrNull
+        val credits = creditsRemaining?.let { CreditBalance(remainingAmount = it, currency = "Credits") }
+
+        return ProviderQuotaSnapshot(
+            accountId = account.accountId,
+            providerType = ProviderType.ANTIGRAVITY,
+            accountLabel = account.label,
+            planName = planName,
+            windows = windows,
+            credits = credits,
+            updatedAtEpochMs = nowMs
+        )
+    }
+
+    private fun normalizeGroupLabel(groupDisplayName: String?, bucketId: String): String {
+        val raw = groupDisplayName?.trim().orEmpty()
+        val idLower = bucketId.lowercase()
+        return when {
+            idLower.startsWith("3p") || raw.contains("Claude", ignoreCase = true) || raw.contains("GPT", ignoreCase = true) ->
+                "Claude/GPT"
+            idLower.startsWith("gemini-argon") || raw.contains("Argon", ignoreCase = true) ->
+                "Gemini Argon"
+            idLower.startsWith("gemini-carbon") || raw.contains("Carbon", ignoreCase = true) ->
+                "Gemini Carbon"
+            idLower.startsWith("gemini") || raw.contains("Gemini", ignoreCase = true) ->
+                "Gemini"
+            raw.isNotBlank() -> raw.removeSuffix(" Models").removeSuffix(" models").trim()
+            else -> ""
+        }
+    }
+
     internal fun parseQuotaResponse(
         account: AccountConfig,
         rawJson: String,
@@ -405,18 +628,8 @@ class AntigravityProvider : QuotaProvider {
             }
         }
 
-        // Summarize most-constrained model into top-level window for uniform widget/alert handling
-        val summaryWindows = mutableListOf<QuotaWindow>()
-        val minModel = modelQuotas.minByOrNull { it.remainingPercent }
-        if (minModel != null) {
-            summaryWindows.add(
-                QuotaWindow(
-                    label = "${minModel.modelName} 额度",
-                    usedPercent = (100f - minModel.remainingPercent).coerceIn(0f, 100f),
-                    resetAtEpochMs = minModel.resetAtEpochMs
-                )
-            )
-        }
+        // Group models into concise quota pool windows (e.g. Gemini 5h / Claude & GPT 5h) instead of per-model clutter
+        val summaryWindows = summarizeModelPoolWindows(modelQuotas)
 
         val creditsRemaining = (root["aiCredits"] as? JsonObject)?.get("remaining")?.let { it as? JsonPrimitive }?.doubleOrNull
             ?: (root["creditsRemaining"] as? JsonPrimitive)?.doubleOrNull
@@ -432,6 +645,44 @@ class AntigravityProvider : QuotaProvider {
             credits = credits,
             updatedAtEpochMs = System.currentTimeMillis()
         )
+    }
+
+    private fun summarizeModelPoolWindows(models: List<ModelQuota>): List<QuotaWindow> {
+        if (models.isEmpty()) return emptyList()
+        val nowMs = System.currentTimeMillis()
+
+        val grouped = linkedMapOf<String, MutableList<ModelQuota>>()
+        for (m in models) {
+            val lower = m.modelName.lowercase()
+            val family = when {
+                lower.contains("claude") || lower.contains("gpt") || lower.contains("o1") || lower.contains("o3") ->
+                    "Claude/GPT"
+                lower.contains("gemini") -> "Gemini"
+                else -> "其他模型"
+            }
+            grouped.getOrPut(family) { mutableListOf() }.add(m)
+        }
+
+        val windows = mutableListOf<QuotaWindow>()
+        for ((family, list) in grouped) {
+            // Deduplicate distinct quota cycles within the same family (e.g. 5h vs weekly) by remaining + reset bucket
+            val minModel = list.minByOrNull { it.remainingPercent } ?: continue
+            val resetMs = minModel.resetAtEpochMs
+            val periodLabel = when {
+                resetMs != null && (resetMs - nowMs) > 24L * 3600_000L -> "周限额"
+                else -> "5 小时窗口"
+            }
+            windows.add(
+                QuotaWindow(
+                    label = "$family · $periodLabel",
+                    usedPercent = (100f - minModel.remainingPercent).coerceIn(0f, 100f),
+                    resetAtEpochMs = resetMs
+                )
+            )
+        }
+
+        // Put the most-constrained family first so widgets highlight it
+        return windows.sortedByDescending { it.usedPercent }
     }
 
     private fun parseEpochMs(el: JsonElement?): Long? {
