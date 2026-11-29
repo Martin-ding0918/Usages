@@ -242,8 +242,6 @@ jobs:
           document: ${{ steps.tgapk.outputs.path }}
 
       - name: Publish GitHub Release on Version Tag
-
-      - name: Publish GitHub Release on Version Tag
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
