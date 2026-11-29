@@ -39,6 +39,7 @@ private fun UsagesRootApp(vm: MainViewModel = viewModel()) {
     val settings by vm.settings.collectAsStateWithLifecycle()
     val isRefreshing by vm.isRefreshing.collectAsStateWithLifecycle()
     val nodeStatus by vm.nodeStatusMessage.collectAsStateWithLifecycle()
+    val antigravityOAuthState by vm.antigravityOAuthState.collectAsStateWithLifecycle()
 
     Scaffold(
         bottomBar = {
@@ -70,12 +71,20 @@ private fun UsagesRootApp(vm: MainViewModel = viewModel()) {
                     accounts = accounts,
                     nodes = nodes,
                     isRefreshing = isRefreshing,
+                    antigravityOAuthState = antigravityOAuthState,
                     onRefreshAll = { vm.refreshAll(force = false) },
                     onRefreshAccount = { vm.refreshAccount(it) },
                     onAddAccount = { type, label, cred, policy, endpoint ->
                         vm.addAccount(type, label, cred, policy, endpoint)
                     },
-                    onDeleteAccount = { vm.deleteAccount(it) }
+                    onDeleteAccount = { vm.deleteAccount(it) },
+                    onStartAntigravityWebLogin = { policy, onOpenUrl ->
+                        vm.startAntigravityWebLogin(policy, onOpenUrl)
+                    },
+                    onSubmitAntigravityManualCallback = { rawInput, policy ->
+                        vm.submitAntigravityManualCallback(rawInput, policy)
+                    },
+                    onCancelAntigravityWebLogin = { vm.cancelAntigravityWebLogin() }
                 )
                 1 -> NodesScreen(
                     nodes = nodes,

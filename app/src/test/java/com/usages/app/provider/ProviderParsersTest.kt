@@ -3,11 +3,17 @@ package com.usages.app.provider
 import com.usages.app.core.model.AccountConfig
 import com.usages.app.core.model.ProviderType
 import com.usages.app.core.model.RoutePolicy
+import com.usages.app.provider.antigravity.AntigravityOAuthManager
 import com.usages.app.provider.antigravity.AntigravityProvider
 import com.usages.app.provider.kimicode.KimiCodeProvider
 import com.usages.app.provider.opencode.OpenCodeProvider
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
+import java.net.URL
 
 class ProviderParsersTest {
 
@@ -128,5 +134,64 @@ class ProviderParsersTest {
         assertEquals("5 小时窗口", snap.windows[1].label)
         assertEquals(27f, snap.windows[1].usedPercent, 0.01f)
         assertNotNull(snap.windows[1].resetAtEpochMs)
+    }
+
+    @Test
+    fun parsesAntigravityFlexibleCredentialFormats() {
+        val provider = AntigravityProvider()
+
+        // 1. Refresh token only (no client_id)
+        val c1 = provider.parseCredential("""{"refresh_token":"1//abc-token"}""")
+        assertEquals("1//abc-token", c1.refreshToken)
+        assertNull(c1.clientId)
+
+        // 2. Nested accounts[] with camelCase (opencode-antigravity-auth)
+        val c2 = provider.parseCredential(
+            """{"version":1,"accounts":[{"email":"a@b.com","refreshToken":"1//nested-rt","managedProjectId":"proj-123"}]}"""
+        )
+        assertEquals("1//nested-rt", c2.refreshToken)
+        assertEquals("proj-123", c2.projectId)
+
+        // 3. Nested token object (Antigravity-Manager export)
+        val c3 = provider.parseCredential(
+            """[{"email":"a@b.com","token":{"refresh_token":"1//mgr-rt","access_token":"ya29.xxx","project_id":"proj-456"}}]"""
+        )
+        assertEquals("1//mgr-rt", c3.refreshToken)
+        assertEquals("ya29.xxx", c3.accessToken)
+        assertEquals("proj-456", c3.projectId)
+
+        // 4. Bare refresh token with accidental leading hyphen
+        val c4 = provider.parseCredential("-1//bare-rt")
+        assertEquals("1//bare-rt", c4.refreshToken)
+    }
+
+    @Test
+    fun antigravityOAuthBuildsUrlAndCapturesLoopbackCallback() = runBlocking {
+        val active = AntigravityOAuthManager.startSession()
+        try {
+            val session = active.session
+            assertTrue(session.authUrl.startsWith("https://accounts.google.com/o/oauth2/v2/auth?"))
+            assertTrue(session.authUrl.contains("code_challenge_method=S256"))
+            assertTrue(session.authUrl.contains("access_type=offline"))
+
+            val extracted = AntigravityOAuthManager.extractCodeFromManualInput(
+                "http://localhost:${session.port}/oauth-callback?code=4/0AtestCode&state=${session.state}",
+                expectedState = session.state
+            )
+            assertEquals("4/0AtestCode", extracted)
+
+            // Simulate browser redirect hitting the loopback HTTP server
+            val callbackJob = async(Dispatchers.IO) {
+                AntigravityOAuthManager.awaitCallbackCode(active, timeoutMs = 5_000L)
+            }
+            delay(100)
+            URL("http://127.0.0.1:${session.port}/oauth-callback?code=4/0Aloopback&state=${session.state}")
+                .openStream()
+                .use { it.readBytes() }
+
+            assertEquals("4/0Aloopback", callbackJob.await())
+        } finally {
+            active.close()
+        }
     }
 }

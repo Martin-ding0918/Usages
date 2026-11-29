@@ -9,6 +9,9 @@ import com.usages.app.core.network.HttpClientFactory
 import com.usages.app.core.proxy.NodeUriParser
 import com.usages.app.core.proxy.ProxyEngine
 import com.usages.app.core.security.CredentialStore
+import com.usages.app.provider.antigravity.AntigravityOAuthManager
+import com.usages.app.provider.antigravity.AntigravityOAuthResult
+import com.usages.app.provider.antigravity.AntigravityOAuthSession
 import com.usages.app.provider.api.QuotaProvider
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.Flow
@@ -307,6 +310,45 @@ class UsagesRepository(
 
     suspend fun markResetNotified(accountId: String, resetEpochMs: Long) {
         snapshotDao.updateLastNotifiedReset(accountId, resetEpochMs)
+    }
+
+    suspend fun exchangeAntigravityOAuthCode(
+        code: String,
+        session: AntigravityOAuthSession,
+        routePolicy: RoutePolicy
+    ): Result<AntigravityOAuthResult> = withContext(Dispatchers.IO) {
+        when (routePolicy) {
+            is RoutePolicy.Direct -> runCatching {
+                val client = httpClientFactory.create(null)
+                AntigravityOAuthManager.exchangeCodeForCredential(code, session, client)
+            }
+            is RoutePolicy.DefaultNode -> {
+                val node = nodeDao.getDefault()?.toDomain()
+                if (node == null) {
+                    Result.failure(QuotaException.ProxyUnavailable("请先在「节点」页导入并设置默认节点，或切换为直连"))
+                } else {
+                    runCatching {
+                        proxyEngine.withProxy(node) { endpoint ->
+                            val client = httpClientFactory.create(endpoint)
+                            AntigravityOAuthManager.exchangeCodeForCredential(code, session, client)
+                        }
+                    }
+                }
+            }
+            is RoutePolicy.SpecificNode -> {
+                val node = nodeDao.getById(routePolicy.nodeId)?.toDomain()
+                if (node == null) {
+                    Result.failure(QuotaException.ProxyUnavailable("指定的独享节点已不存在，请重新选择"))
+                } else {
+                    runCatching {
+                        proxyEngine.withProxy(node) { endpoint ->
+                            val client = httpClientFactory.create(endpoint)
+                            AntigravityOAuthManager.exchangeCodeForCredential(code, session, client)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // endregion
