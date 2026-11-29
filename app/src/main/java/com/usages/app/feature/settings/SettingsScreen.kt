@@ -16,6 +16,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.FileUpload
+import androidx.compose.material.icons.filled.InstallMobile
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.NotificationsOff
 import androidx.compose.material.icons.filled.SystemUpdate
@@ -33,8 +34,12 @@ import com.usages.app.BuildConfig
 import com.usages.app.core.backup.BackupPreview
 import com.usages.app.core.backup.RestoreMode
 import com.usages.app.core.model.AppSettings
-import com.usages.app.ui.theme.UsagesColors
+import com.usages.app.core.model.ThemeMode
+import com.usages.app.core.update.AppReleaseInfo
+import com.usages.app.core.update.AppUpdateInstaller
+import com.usages.app.ui.theme.UsagesThemeExtras
 import com.usages.app.worker.QuotaAlertManager
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -49,6 +54,8 @@ fun SettingsScreen(
     onRequestNotificationPermission: () -> Unit,
     onUpdateSettings: (AppSettings) -> Unit,
     onCheckForUpdate: () -> Unit,
+    onDownloadUpdate: (AppReleaseInfo) -> Unit,
+    onCancelUpdateDownload: () -> Unit,
     onDismissUpdateState: () -> Unit,
     onExportBackup: (Uri, String) -> Unit,
     onInspectBackup: (Uri, String) -> Unit,
@@ -56,6 +63,7 @@ fun SettingsScreen(
     onResetBackupState: () -> Unit
 ) {
     val context = LocalContext.current
+    val extraColors = UsagesThemeExtras.colors
 
     var showExportPassDialog by remember { mutableStateOf(false) }
     var pendingExportPassphrase by remember { mutableStateOf("") }
@@ -87,6 +95,28 @@ fun SettingsScreen(
             context.startActivity(intent)
         }.onFailure {
             Toast.makeText(context, "无法打开浏览器", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun launchApkInstaller(apkFile: File) {
+        if (!AppUpdateInstaller.canRequestPackageInstalls(context)) {
+            Toast.makeText(context, "请先允许「安装未知应用」，授权后返回再点立即安装", Toast.LENGTH_LONG).show()
+            runCatching { context.startActivity(AppUpdateInstaller.buildInstallSettingsIntent(context)) }
+            return
+        }
+        runCatching {
+            context.startActivity(AppUpdateInstaller.buildInstallApkIntent(context, apkFile))
+        }.onFailure { err ->
+            Toast.makeText(context, "调起安装器失败: ${err.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    // Automatically trigger installer once APK finishes downloading if install permission is already granted
+    LaunchedEffect(updateState) {
+        if (updateState is AppUpdateUiState.ReadyToInstall &&
+            AppUpdateInstaller.canRequestPackageInstalls(context)
+        ) {
+            launchApkInstaller(updateState.apkFile)
         }
     }
 
@@ -122,9 +152,51 @@ fun SettingsScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // Section 1: Sync & Proxy
+            // Section 1: Appearance & Widgets
+            SettingsSectionCard(title = "外观与小组件") {
+                Text("主题模式", style = MaterialTheme.typography.labelLarge)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    ThemeMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = settings.themeMode == mode,
+                            onClick = { onUpdateSettings(settings.copy(themeMode = mode)) },
+                            label = { Text(mode.displayName) }
+                        )
+                    }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                Text(
+                    text = "桌面小组件背景不透明度（当前 ${settings.widgetBackgroundOpacity}%）",
+                    style = MaterialTheme.typography.labelLarge
+                )
+                val opacities = listOf(100 to "100%", 92 to "92%", 75 to "75%", 50 to "50%", 25 to "25%", 0 to "全透明")
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    opacities.forEach { (pct, label) ->
+                        FilterChip(
+                            selected = settings.widgetBackgroundOpacity == pct,
+                            onClick = { onUpdateSettings(settings.copy(widgetBackgroundOpacity = pct)) },
+                            label = { Text(label) }
+                        )
+                    }
+                }
+                Text(
+                    text = "切换主题或透明度会立即同步到桌面 2×2 / 4×2 小组件；长按 4×2 聚合卡可自选展示账号。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            // Section 2: Sync & Proxy
             SettingsSectionCard(title = "同步与代理") {
-                Text("后台刷新频率", style = MaterialTheme.typography.labelLarge)
+                Text("后台定时刷新频率", style = MaterialTheme.typography.labelLarge)
                 val intervals = listOf(30L to "每 30 分钟", 60L to "每 1 小时", 120L to "每 2 小时", 0L to "仅手动刷新")
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -134,6 +206,23 @@ fun SettingsScreen(
                         FilterChip(
                             selected = settings.refreshIntervalMinutes == mins,
                             onClick = { onUpdateSettings(settings.copy(refreshIntervalMinutes = mins)) },
+                            label = { Text(label) }
+                        )
+                    }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                Text("打开 / 切回前台自动静默刷新", style = MaterialTheme.typography.labelLarge)
+                val resumeOptions = listOf(0 to "关闭", 5 to "超 5 分钟", 15 to "超 15 分钟", 30 to "超 30 分钟")
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    resumeOptions.forEach { (mins, label) ->
+                        FilterChip(
+                            selected = settings.autoRefreshOnResumeMinutes == mins,
+                            onClick = { onUpdateSettings(settings.copy(autoRefreshOnResumeMinutes = mins)) },
                             label = { Text(label) }
                         )
                     }
@@ -161,11 +250,11 @@ fun SettingsScreen(
                 }
             }
 
-            // Section 2: Alerts
+            // Section 3: Alerts & Persistent Brief
             SettingsSectionCard(title = "本地通知提醒") {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasNotificationPermission) {
                     Surface(
-                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f),
+                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.75f),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
@@ -189,7 +278,7 @@ fun SettingsScreen(
                                 )
                             }
                             Text(
-                                text = "Android 13+ 需要授予通知权限，低余量预警与额度重置提醒才能正常弹出。",
+                                text = "Android 13+ 需要授予通知权限，低余量预警、重置提醒与通知栏简报才能正常显示。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onErrorContainer
                             )
@@ -204,6 +293,29 @@ fun SettingsScreen(
                         }
                     }
                 }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text("通知栏常驻额度简报（静默）")
+                        Text(
+                            "下拉状态栏即可查看主力账号剩余额度/余额并支持一键刷新，不响铃不弹窗",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = settings.enablePersistentStatusNotification,
+                        onCheckedChange = {
+                            onUpdateSettings(settings.copy(enablePersistentStatusNotification = it))
+                        }
+                    )
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -269,7 +381,7 @@ fun SettingsScreen(
                 }
             }
 
-            // Section 3: Encrypted Backup & Restore
+            // Section 4: Encrypted Backup & Restore
             SettingsSectionCard(title = "加密备份与恢复") {
                 Text(
                     text = "使用自定义口令（PBKDF2 + AES-256-GCM）导出账号凭证、订阅链接、节点与设置到本地 .usages 文件，换机或重装可一键还原。",
@@ -290,7 +402,7 @@ fun SettingsScreen(
                         Text(
                             text = backupState.message,
                             style = MaterialTheme.typography.bodySmall,
-                            color = if (backupState.isError) MaterialTheme.colorScheme.error else UsagesColors.HealthyGreen
+                            color = if (backupState.isError) MaterialTheme.colorScheme.error else extraColors.healthy
                         )
                     }
                     else -> Unit
@@ -327,10 +439,10 @@ fun SettingsScreen(
                 }
             }
 
-            // Section 4: System Battery & Widgets
+            // Section 5: System Battery & Widgets
             SettingsSectionCard(title = "省电白名单与小组件排查") {
                 Text(
-                    text = "如果桌面小组件长时间未自动刷新，可将本应用加入系统电池优化白名单（后台代理内核仅按需短暂拉起，不常驻耗电）。单卡小组件长按可重新绑定账号。",
+                    text = "如果桌面小组件长时间未自动刷新，可将本应用加入系统电池优化白名单（后台代理内核仅按需短暂拉起，不常驻耗电）。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -346,7 +458,7 @@ fun SettingsScreen(
                 }
             }
 
-            // Section 5: About & In-App Update Check
+            // Section 6: About & In-App Update
             SettingsSectionCard(title = "关于与版本更新") {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -367,7 +479,8 @@ fun SettingsScreen(
                     }
                     Button(
                         onClick = onCheckForUpdate,
-                        enabled = updateState !is AppUpdateUiState.Checking
+                        enabled = updateState !is AppUpdateUiState.Checking &&
+                            updateState !is AppUpdateUiState.Downloading
                     ) {
                         Icon(Icons.Default.SystemUpdate, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
@@ -383,7 +496,7 @@ fun SettingsScreen(
                         Text(
                             text = "✓ 当前已是最新版本（v${updateState.currentVersion}）",
                             style = MaterialTheme.typography.bodySmall,
-                            color = UsagesColors.HealthyGreen
+                            color = extraColors.healthy
                         )
                     }
                     is AppUpdateUiState.Error -> {
@@ -434,63 +547,136 @@ fun SettingsScreen(
         )
     }
 
-    // New Version Available Dialog
-    if (updateState is AppUpdateUiState.UpdateAvailable) {
-        val release = updateState.result.latestRelease
-        val sizeText = release.apkSizeBytes?.let { bytes ->
-            String.format(Locale.US, "（%.1f MB）", bytes / (1024.0 * 1024.0))
-        }.orEmpty()
-        AlertDialog(
-            onDismissRequest = onDismissUpdateState,
-            title = { Text("发现新版本 ${release.versionTag}") },
-            text = {
-                Column(
-                    modifier = Modifier.verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        text = "当前版本：v${updateState.result.currentVersion} → 最新版本：${release.versionTag}",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                    if (release.releaseNotes.isNotBlank()) {
+    // Update Available / Downloading / Ready-to-Install Dialogs
+    when (val state = updateState) {
+        is AppUpdateUiState.UpdateAvailable -> {
+            val release = state.result.latestRelease
+            val sizeText = release.apkSizeBytes?.let { bytes ->
+                String.format(Locale.US, "（%.1f MB）", bytes / (1024.0 * 1024.0))
+            }.orEmpty()
+            AlertDialog(
+                onDismissRequest = onDismissUpdateState,
+                title = { Text("发现新版本 ${release.versionTag}") },
+                text = {
+                    Column(
+                        modifier = Modifier.verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         Text(
-                            text = release.releaseNotes.take(1200),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            text = "当前版本：v${state.result.currentVersion} → 最新版本：${release.versionTag}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
                         )
+                        if (release.releaseNotes.isNotBlank()) {
+                            Text(
+                                text = release.releaseNotes.take(1200),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        val targetUrl = release.apkDownloadUrl ?: release.htmlUrl
-                        openExternalUrl(targetUrl)
-                        onDismissUpdateState()
-                    }
-                ) {
-                    Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text(if (release.apkDownloadUrl != null) "下载 APK$sizeText" else "前往 Release")
-                }
-            },
-            dismissButton = {
-                Row {
+                },
+                confirmButton = {
                     if (release.apkDownloadUrl != null) {
+                        Button(onClick = { onDownloadUpdate(release) }) {
+                            Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("应用内下载$sizeText")
+                        }
+                    } else {
+                        Button(
+                            onClick = {
+                                openExternalUrl(release.htmlUrl)
+                                onDismissUpdateState()
+                            }
+                        ) {
+                            Text("前往 Release")
+                        }
+                    }
+                },
+                dismissButton = {
+                    Row {
                         TextButton(
                             onClick = {
                                 openExternalUrl(release.htmlUrl)
                                 onDismissUpdateState()
                             }
                         ) {
-                            Text("查看详情")
+                            Text("浏览器打开")
                         }
+                        TextButton(onClick = onDismissUpdateState) { Text("稍后") }
                     }
+                }
+            )
+        }
+        is AppUpdateUiState.Downloading -> {
+            val progress = if (state.totalBytes > 0L) {
+                (state.downloadedBytes.toFloat() / state.totalBytes.toFloat()).coerceIn(0f, 1f)
+            } else null
+            val downloadedMb = state.downloadedBytes / (1024.0 * 1024.0)
+            val progressText = if (state.totalBytes > 0L && progress != null) {
+                val totalMb = state.totalBytes / (1024.0 * 1024.0)
+                String.format(Locale.US, "%.1f / %.1f MB（%d%%）", downloadedMb, totalMb, (progress * 100).toInt())
+            } else {
+                String.format(Locale.US, "已下载 %.1f MB...", downloadedMb)
+            }
+            AlertDialog(
+                onDismissRequest = {},
+                title = { Text("正在下载 ${state.release.versionTag}") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        if (progress != null) {
+                            LinearProgressIndicator(
+                                progress = { progress },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        } else {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        }
+                        Text(
+                            text = "$progressText（如直连较慢将自动切换代理节点）",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                },
+                confirmButton = {},
+                dismissButton = {
+                    TextButton(onClick = onCancelUpdateDownload) {
+                        Text("取消下载")
+                    }
+                }
+            )
+        }
+        is AppUpdateUiState.ReadyToInstall -> {
+            val canInstall = AppUpdateInstaller.canRequestPackageInstalls(context)
+            AlertDialog(
+                onDismissRequest = onDismissUpdateState,
+                title = { Text("${state.release.versionTag} 下载完成") },
+                text = {
+                    Text(
+                        text = if (canInstall) {
+                            "安装包已准备就绪，点击下方按钮立即调起系统安装器完成覆盖升级。"
+                        } else {
+                            "安装包已下载完成。请先授予本应用「安装未知应用」权限，授权后返回点击「立即安装」即可。"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                },
+                confirmButton = {
+                    Button(onClick = { launchApkInstaller(state.apkFile) }) {
+                        Icon(Icons.Default.InstallMobile, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(if (canInstall) "立即安装" else "去授权并安装")
+                    }
+                },
+                dismissButton = {
                     TextButton(onClick = onDismissUpdateState) { Text("稍后") }
                 }
-            }
-        )
+            )
+        }
+        else -> Unit
     }
 }
 

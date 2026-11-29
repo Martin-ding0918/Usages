@@ -15,16 +15,20 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.usages.app.MainActivity
 import com.usages.app.R
+import com.usages.app.core.database.AccountWithQuota
 import com.usages.app.core.model.AccountConfig
 import com.usages.app.core.model.AppSettings
 import com.usages.app.core.model.ProviderQuotaSnapshot
+import com.usages.app.core.util.QuotaFormatters
 
 object QuotaAlertManager {
 
     const val CHANNEL_LOW_QUOTA = "usages_low_quota"
     const val CHANNEL_RESET_REMINDER = "usages_reset_reminder"
+    const val CHANNEL_STATUS_BRIEF = "usages_status_brief"
 
     private const val PREFS_ALARMS = "usages_alarm_registry"
+    private const val STATUS_BRIEF_NOTIF_ID = 9002
 
     fun hasNotificationPermission(context: Context): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true
@@ -41,7 +45,7 @@ object QuotaAlertManager {
             "低余量预警",
             NotificationManager.IMPORTANCE_DEFAULT
         ).apply {
-            description = "当 AI 订阅窗口用量达到预警阈值时提醒（每周期每窗口仅提醒一次）"
+            description = "当 AI 订阅窗口用量达到预警阈值或余额不足时提醒（每周期仅提醒一次）"
         }
         val resetChannel = NotificationChannel(
             CHANNEL_RESET_REMINDER,
@@ -50,8 +54,17 @@ object QuotaAlertManager {
         ).apply {
             description = "当耗尽或低余量的 AI 订阅额度到达重置时间时提醒"
         }
+        val briefChannel = NotificationChannel(
+            CHANNEL_STATUS_BRIEF,
+            "通知栏额度简报",
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = "低优先级静默常驻通知，下拉状态栏随时查看主力账号余量与余额"
+            setShowBadge(false)
+        }
         manager.createNotificationChannel(lowQuotaChannel)
         manager.createNotificationChannel(resetChannel)
+        manager.createNotificationChannel(briefChannel)
     }
 
     fun evaluateAndNotify(
@@ -62,7 +75,6 @@ object QuotaAlertManager {
         notifiedWindows: Map<String, Long>,
         onNotifiedWindowsUpdated: (Map<String, Long>) -> Unit
     ) {
-        if (snapshot.windows.isEmpty()) return
         val now = System.currentTimeMillis()
         val updatedNotified = notifiedWindows.toMutableMap()
         var changed = false
@@ -102,9 +114,101 @@ object QuotaAlertManager {
             }
         }
 
+        // Credit-only providers (e.g. DeepSeek): alert once per day when unavailable or depleted
+        val credits = snapshot.credits
+        if (snapshot.windows.isEmpty() && credits != null && settings.enableLowQuotaAlert) {
+            val isDepleted = !credits.isAvailable || credits.remainingAmount <= 0.0
+            val dayKey = now / 86_400_000L
+            if (isDepleted && updatedNotified["_balance"] != dayKey) {
+                val balText = QuotaFormatters.formatCreditAmount(credits.remainingAmount, credits.currency)
+                postNotification(
+                    context = context,
+                    channelId = CHANNEL_LOW_QUOTA,
+                    notificationId = ("low_${account.accountId}_balance").hashCode(),
+                    title = "${account.label} 余额不足",
+                    text = "当前余额 $balText，API 调用可能受限，请及时充值"
+                )
+                updatedNotified["_balance"] = dayKey
+                changed = true
+            }
+        }
+
         if (changed) {
             onNotifiedWindowsUpdated(updatedNotified)
         }
+    }
+
+    fun updatePersistentStatusBrief(
+        context: Context,
+        accounts: List<AccountWithQuota>,
+        enabled: Boolean
+    ) {
+        val manager = NotificationManagerCompat.from(context)
+        if (!enabled || accounts.isEmpty() || !hasNotificationPermission(context)) {
+            manager.cancel(STATUS_BRIEF_NOTIF_ID)
+            return
+        }
+        ensureChannels(context)
+
+        val nowMs = System.currentTimeMillis()
+        val lines = accounts.take(4).map { item ->
+            val snap = item.snapshot
+            val primaryWindow = snap?.windows?.let { QuotaFormatters.selectHighlightWindows(it, 1).firstOrNull() }
+            val credits = snap?.credits
+            when {
+                primaryWindow != null -> {
+                    val rem = (100f - primaryWindow.usedPercent).coerceIn(0f, 100f).toInt()
+                    val cd = primaryWindow.resetAtEpochMs?.let {
+                        " (${QuotaFormatters.formatResetCountdown(it, nowMs = nowMs, compact = true)})"
+                    }.orEmpty()
+                    "${item.account.label}: 剩 $rem%$cd"
+                }
+                credits != null -> {
+                    val bal = QuotaFormatters.formatCreditAmount(credits.remainingAmount, credits.currency)
+                    "${item.account.label}: $bal"
+                }
+                else -> "${item.account.label}: 待刷新"
+            }
+        }
+
+        val latestUpdated = accounts.mapNotNull { it.updatedAtEpochMs }.maxOrNull()
+        val freshness = latestUpdated?.let { QuotaFormatters.formatCompactAgo(it, nowMs) } ?: "未刷新"
+        val title = "AI 额度简报 · $freshness"
+        val summaryLine = lines.firstOrNull().orEmpty()
+        val bigText = lines.joinToString("\n")
+
+        val openAppIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val contentIntent = PendingIntent.getActivity(
+            context,
+            10,
+            openAppIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val refreshIntent = Intent(context, QuotaQuickRefreshReceiver::class.java)
+        val refreshPi = PendingIntent.getBroadcast(
+            context,
+            11,
+            refreshIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val notification = NotificationCompat.Builder(context, CHANNEL_STATUS_BRIEF)
+            .setSmallIcon(R.drawable.ic_stat_usages)
+            .setContentTitle(title)
+            .setContentText(summaryLine)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(bigText))
+            .setContentIntent(contentIntent)
+            .addAction(0, "立即刷新", refreshPi)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .build()
+
+        manager.notify(STATUS_BRIEF_NOTIF_ID, notification)
     }
 
     private fun scheduleResetAlarm(
@@ -127,7 +231,6 @@ object QuotaAlertManager {
             intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        // Use non-exact inexact-idle alarm to avoid SCHEDULE_EXACT_ALARM permission requirement
         alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMs, pi)
         rememberAlarmCode(context, accountId, requestCode)
     }
@@ -139,7 +242,6 @@ object QuotaAlertManager {
         val codes = prefs.getStringSet(key, emptySet()).orEmpty()
             .mapNotNull { it.toIntOrNull() }
             .toMutableSet()
-        // Also cancel legacy v1 alarm request code
         codes += ("reset_$accountId").hashCode()
 
         codes.forEach { requestCode ->
@@ -222,6 +324,12 @@ class QuotaResetAlarmReceiver : BroadcastReceiver() {
             title = "$label 额度已重置",
             text = "$window 已刷新回血，可以继续使用"
         )
+        QuotaSyncWorker.enqueueOneTime(context, force = true)
+    }
+}
+
+class QuotaQuickRefreshReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
         QuotaSyncWorker.enqueueOneTime(context, force = true)
     }
 }

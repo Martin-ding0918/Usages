@@ -10,6 +10,7 @@ import com.usages.app.core.proxy.ProxyEngine
 import com.usages.app.core.proxy.SingBoxLocalProxyEngine
 import com.usages.app.core.security.SecureCredentialStore
 import com.usages.app.provider.antigravity.AntigravityProvider
+import com.usages.app.provider.deepseek.DeepSeekProvider
 import com.usages.app.provider.kimicode.KimiCodeProvider
 import com.usages.app.provider.opencode.OpenCodeProvider
 import com.usages.app.worker.QuotaAlertManager
@@ -46,7 +47,8 @@ class UsagesApplication : Application() {
             ProviderType.KIMI_CODE to KimiCodeProvider(),
             ProviderType.OPENCODE_GO to OpenCodeProvider(ProviderType.OPENCODE_GO),
             ProviderType.OPENCODE_ZEN to OpenCodeProvider(ProviderType.OPENCODE_ZEN),
-            ProviderType.ANTIGRAVITY to AntigravityProvider()
+            ProviderType.ANTIGRAVITY to AntigravityProvider(),
+            ProviderType.DEEPSEEK to DeepSeekProvider()
         )
 
         repository = UsagesRepository(
@@ -88,6 +90,10 @@ class UsagesApplication : Application() {
         appScope.launch {
             val settings = repository.settingsFlow.first()
             QuotaSyncWorker.schedulePeriodic(this@UsagesApplication, settings.refreshIntervalMinutes)
+            if (settings.enablePersistentStatusNotification) {
+                val accounts = repository.getAccountsWithQuotaOnce()
+                QuotaAlertManager.updatePersistentStatusBrief(this@UsagesApplication, accounts, true)
+            }
         }
     }
 }

@@ -33,25 +33,42 @@ import com.usages.app.feature.dashboard.DashboardScreen
 import com.usages.app.feature.nodes.NodesScreen
 import com.usages.app.feature.settings.SettingsScreen
 import com.usages.app.ui.theme.UsagesTheme
+import com.usages.app.ui.theme.resolveDarkTheme
 import com.usages.app.worker.QuotaAlertManager
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
-            navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT)
-        )
         setContent {
-            UsagesTheme {
-                UsagesRootApp()
+            val vm: MainViewModel = viewModel()
+            val settings by vm.settings.collectAsStateWithLifecycle()
+            val isDarkTheme = resolveDarkTheme(settings.themeMode)
+
+            DisposableEffect(isDarkTheme) {
+                enableEdgeToEdge(
+                    statusBarStyle = if (isDarkTheme) {
+                        SystemBarStyle.dark(Color.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+                    },
+                    navigationBarStyle = if (isDarkTheme) {
+                        SystemBarStyle.dark(Color.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+                    }
+                )
+                onDispose {}
+            }
+
+            UsagesTheme(darkTheme = isDarkTheme) {
+                UsagesRootApp(vm = vm)
             }
         }
     }
 }
 
 @Composable
-private fun UsagesRootApp(vm: MainViewModel = viewModel()) {
+private fun UsagesRootApp(vm: MainViewModel) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
@@ -81,6 +98,7 @@ private fun UsagesRootApp(vm: MainViewModel = viewModel()) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 hasNotificationPermission = QuotaAlertManager.hasNotificationPermission(context)
+                vm.refreshIfStaleOnResume()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -189,13 +207,16 @@ private fun UsagesRootApp(vm: MainViewModel = viewModel()) {
                     onRequestNotificationPermission = { requestNotificationPermissionIfNeeded() },
                     onUpdateSettings = { updated ->
                         if ((!settings.enableLowQuotaAlert && updated.enableLowQuotaAlert) ||
-                            (!settings.enableResetReminder && updated.enableResetReminder)
+                            (!settings.enableResetReminder && updated.enableResetReminder) ||
+                            (!settings.enablePersistentStatusNotification && updated.enablePersistentStatusNotification)
                         ) {
                             requestNotificationPermissionIfNeeded()
                         }
                         vm.updateSettings(updated)
                     },
                     onCheckForUpdate = { vm.checkForAppUpdate() },
+                    onDownloadUpdate = { vm.downloadUpdateApk(it) },
+                    onCancelUpdateDownload = { vm.cancelUpdateDownload() },
                     onDismissUpdateState = { vm.dismissUpdateState() },
                     onExportBackup = { uri, pass -> vm.exportBackupToUri(uri, pass) },
                     onInspectBackup = { uri, pass -> vm.inspectBackupFromUri(uri, pass) },

@@ -68,14 +68,25 @@ class UsagesRepository(
     private val keyEnableLowAlert = booleanPreferencesKey("enable_low_alert")
     private val keyEnableResetReminder = booleanPreferencesKey("enable_reset_reminder")
     private val keyEnableProxyAutoFailover = booleanPreferencesKey("enable_proxy_auto_failover")
+    private val keyThemeMode = stringPreferencesKey("theme_mode")
+    private val keyWidgetBgOpacity = intPreferencesKey("widget_bg_opacity")
+    private val keyAutoRefreshResumeMin = intPreferencesKey("auto_refresh_resume_min")
+    private val keyEnableStatusBrief = booleanPreferencesKey("enable_status_brief")
 
     val settingsFlow: Flow<AppSettings> = context.settingsDataStore.data.map { prefs ->
+        val theme = prefs[keyThemeMode]?.let { raw ->
+            runCatching { ThemeMode.valueOf(raw) }.getOrNull()
+        } ?: ThemeMode.SYSTEM
         AppSettings(
             refreshIntervalMinutes = prefs[keyRefreshInterval] ?: 30L,
             lowQuotaAlertThresholdPercent = prefs[keyAlertThreshold] ?: 85,
             enableLowQuotaAlert = prefs[keyEnableLowAlert] ?: true,
             enableResetReminder = prefs[keyEnableResetReminder] ?: true,
-            enableProxyAutoFailover = prefs[keyEnableProxyAutoFailover] ?: true
+            enableProxyAutoFailover = prefs[keyEnableProxyAutoFailover] ?: true,
+            themeMode = theme,
+            widgetBackgroundOpacity = (prefs[keyWidgetBgOpacity] ?: 92).coerceIn(0, 100),
+            autoRefreshOnResumeMinutes = (prefs[keyAutoRefreshResumeMin] ?: 5).coerceAtLeast(0),
+            enablePersistentStatusNotification = prefs[keyEnableStatusBrief] ?: false
         )
     }
 
@@ -86,6 +97,10 @@ class UsagesRepository(
             prefs[keyEnableLowAlert] = settings.enableLowQuotaAlert
             prefs[keyEnableResetReminder] = settings.enableResetReminder
             prefs[keyEnableProxyAutoFailover] = settings.enableProxyAutoFailover
+            prefs[keyThemeMode] = settings.themeMode.name
+            prefs[keyWidgetBgOpacity] = settings.widgetBackgroundOpacity.coerceIn(0, 100)
+            prefs[keyAutoRefreshResumeMin] = settings.autoRefreshOnResumeMinutes.coerceAtLeast(0)
+            prefs[keyEnableStatusBrief] = settings.enablePersistentStatusNotification
         }
     }
 
@@ -171,6 +186,69 @@ class UsagesRepository(
                 AppUpdateChecker.fetchLatestRelease(client, currentVersion)
             }
         }
+
+    suspend fun downloadUpdateApk(
+        url: String,
+        targetFile: java.io.File,
+        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit
+    ): Result<java.io.File> = withContext(Dispatchers.IO) {
+        suspend fun performDownload(client: OkHttpClient): java.io.File {
+            val downloadClient = client.newBuilder()
+                .readTimeout(120, java.util.concurrent.TimeUnit.SECONDS)
+                .build()
+            val req = Request.Builder()
+                .url(url)
+                .header("User-Agent", "Usages-Android/${BuildConfig.VERSION_NAME}")
+                .build()
+            downloadClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) error("下载失败 (HTTP ${resp.code})")
+                val body = resp.body ?: error("服务器返回空文件")
+                val total = body.contentLength()
+                var downloaded = 0L
+                val buffer = ByteArray(16 * 1024)
+                body.byteStream().use { input ->
+                    targetFile.outputStream().use { output ->
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            val read = input.read(buffer)
+                            if (read == -1) break
+                            output.write(buffer, 0, read)
+                            downloaded += read
+                            onProgress(downloaded, total)
+                        }
+                        output.flush()
+                    }
+                }
+            }
+            if (!targetFile.exists() || targetFile.length() == 0L) {
+                error("下载的 APK 文件为空")
+            }
+            return targetFile
+        }
+
+        val directAttempt = runCatching {
+            performDownload(httpClientFactory.create(null))
+        }
+        if (directAttempt.isSuccess) {
+            return@withContext directAttempt
+        }
+        if (directAttempt.exceptionOrNull() is CancellationException) {
+            runCatching { targetFile.delete() }
+            throw directAttempt.exceptionOrNull() as CancellationException
+        }
+        runCatching { targetFile.delete() }
+
+        val hasNodes = nodeDao.getAll().isNotEmpty()
+        if (!hasNodes) {
+            return@withContext directAttempt
+        }
+        executeWithRoutePolicy(RoutePolicy.DefaultNode) { client ->
+            performDownload(client)
+        }.onFailure { err ->
+            runCatching { targetFile.delete() }
+            if (err is CancellationException) throw err
+        }
+    }
 
     // endregion
 

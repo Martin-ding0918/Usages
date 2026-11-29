@@ -6,6 +6,7 @@ import androidx.work.*
 import com.usages.app.UsagesApplication
 import com.usages.app.feature.widget.MultiAccountWidget
 import com.usages.app.feature.widget.SingleAccountWidget
+import kotlinx.coroutines.flow.first
 import java.util.concurrent.TimeUnit
 
 class QuotaSyncWorker(
@@ -20,6 +21,13 @@ class QuotaSyncWorker(
             app.repository.refreshAll(force = force)
             SingleAccountWidget().updateAll(applicationContext)
             MultiAccountWidget().updateAll(applicationContext)
+            val settings = app.repository.settingsFlow.first()
+            val accounts = app.repository.getAccountsWithQuotaOnce()
+            QuotaAlertManager.updatePersistentStatusBrief(
+                context = applicationContext,
+                accounts = accounts,
+                enabled = settings.enablePersistentStatusNotification
+            )
             Result.success()
         } catch (_: Exception) {
             Result.retry()

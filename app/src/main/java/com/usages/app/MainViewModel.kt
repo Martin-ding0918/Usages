@@ -14,11 +14,14 @@ import com.usages.app.core.model.ProxyNode
 import com.usages.app.core.model.QuotaHistoryPoint
 import com.usages.app.core.model.RoutePolicy
 import com.usages.app.core.model.SubscriptionSource
+import com.usages.app.core.update.AppReleaseInfo
 import com.usages.app.core.update.AppUpdateCheckResult
+import com.usages.app.core.update.AppUpdateInstaller
 import com.usages.app.feature.widget.MultiAccountWidget
 import com.usages.app.feature.widget.SingleAccountWidget
 import com.usages.app.provider.antigravity.ActiveAntigravityOAuthSession
 import com.usages.app.provider.antigravity.AntigravityOAuthManager
+import com.usages.app.worker.QuotaAlertManager
 import com.usages.app.worker.QuotaSyncWorker
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -26,6 +29,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 
 sealed interface AntigravityOAuthUiState {
     data object Idle : AntigravityOAuthUiState
@@ -40,6 +44,15 @@ sealed interface AppUpdateUiState {
     data object Checking : AppUpdateUiState
     data class UpToDate(val currentVersion: String) : AppUpdateUiState
     data class UpdateAvailable(val result: AppUpdateCheckResult) : AppUpdateUiState
+    data class Downloading(
+        val release: AppReleaseInfo,
+        val downloadedBytes: Long,
+        val totalBytes: Long
+    ) : AppUpdateUiState
+    data class ReadyToInstall(
+        val release: AppReleaseInfo,
+        val apkFile: File
+    ) : AppUpdateUiState
     data class Error(val message: String) : AppUpdateUiState
 }
 
@@ -89,18 +102,45 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var activeOAuthSession: ActiveAntigravityOAuthSession? = null
     private var oauthWaitJob: Job? = null
     private var batchTestJob: Job? = null
+    private var updateDownloadJob: Job? = null
+    private var lastAutoResumeCheckMs: Long = 0L
 
     val isLibboxAvailable: Boolean = app.proxyEngine.isLibboxAvailable()
 
     fun observeAccountHistory(accountId: String): Flow<List<QuotaHistoryPoint>> =
         repository.observeAccountHistory(accountId, days = 7)
 
+    fun refreshIfStaleOnResume() {
+        viewModelScope.launch {
+            if (_isRefreshing.value) return@launch
+            val currentSettings = repository.settingsFlow.first()
+            val thresholdMin = currentSettings.autoRefreshOnResumeMinutes
+            if (thresholdMin <= 0) return@launch
+
+            val now = System.currentTimeMillis()
+            if (now - lastAutoResumeCheckMs < 60_000L) return@launch
+            lastAutoResumeCheckMs = now
+
+            val currentAccounts = repository.getAccountsWithQuotaOnce()
+            if (currentAccounts.isEmpty()) return@launch
+
+            val thresholdMs = thresholdMin * 60_000L
+            val hasStale = currentAccounts.any { item ->
+                val updatedAt = item.updatedAtEpochMs
+                updatedAt == null || (now - updatedAt) >= thresholdMs
+            }
+            if (hasStale) {
+                refreshAll(force = false)
+            }
+        }
+    }
+
     fun refreshAll(force: Boolean = true) {
         viewModelScope.launch {
             _isRefreshing.value = true
             try {
                 repository.refreshAll(force = force)
-                updateWidgets()
+                updateWidgetsAndBrief()
             } finally {
                 _isRefreshing.value = false
             }
@@ -112,7 +152,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _isRefreshing.value = true
             try {
                 repository.refreshAccountById(accountId, force = true)
-                updateWidgets()
+                updateWidgetsAndBrief()
             } finally {
                 _isRefreshing.value = false
             }
@@ -131,7 +171,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val created = repository.addAccount(providerType, label, credential, routePolicy, customEndpoint)
                 repository.refreshAccount(created, force = true)
-                updateWidgets()
+                updateWidgetsAndBrief()
             } finally {
                 _isRefreshing.value = false
             }
@@ -157,7 +197,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 if (updated != null) {
                     repository.refreshAccount(updated, force = true)
-                    updateWidgets()
+                    updateWidgetsAndBrief()
                 }
             } finally {
                 _isRefreshing.value = false
@@ -168,14 +208,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun reorderAccounts(orderedAccountIds: List<String>) {
         viewModelScope.launch {
             repository.reorderAccounts(orderedAccountIds)
-            updateWidgets()
+            updateWidgetsAndBrief()
         }
     }
 
     fun deleteAccount(accountId: String) {
         viewModelScope.launch {
             repository.deleteAccount(accountId)
-            updateWidgets()
+            updateWidgetsAndBrief()
         }
     }
 
@@ -354,13 +394,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             repository.updateSettings(newSettings)
             QuotaSyncWorker.schedulePeriodic(app, newSettings.refreshIntervalMinutes)
+            updateWidgetsAndBrief(newSettings)
         }
     }
 
-    // region App Update Check
+    // region App Update Check & In-App Download
 
     fun checkForAppUpdate() {
-        if (_updateState.value is AppUpdateUiState.Checking) return
+        if (_updateState.value is AppUpdateUiState.Checking ||
+            _updateState.value is AppUpdateUiState.Downloading
+        ) return
         viewModelScope.launch {
             _updateState.value = AppUpdateUiState.Checking
             val res = repository.checkForAppUpdate()
@@ -379,8 +422,59 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun dismissUpdateState() {
+    fun downloadUpdateApk(release: AppReleaseInfo) {
+        val url = release.apkDownloadUrl
+        if (url.isNullOrBlank()) {
+            _updateState.value = AppUpdateUiState.Error("该版本未提供可直接下载的 APK 文件")
+            return
+        }
+        updateDownloadJob?.cancel()
+        updateDownloadJob = viewModelScope.launch {
+            val expectedSize = release.apkSizeBytes ?: -1L
+            _updateState.value = AppUpdateUiState.Downloading(
+                release = release,
+                downloadedBytes = 0L,
+                totalBytes = expectedSize
+            )
+            val targetFile = withContext(Dispatchers.IO) {
+                AppUpdateInstaller.prepareTargetApkFile(app, release.apkName)
+            }
+            var lastEmitMs = 0L
+            try {
+                val res = repository.downloadUpdateApk(url, targetFile) { downloaded, total ->
+                    val now = System.currentTimeMillis()
+                    val resolvedTotal = if (total > 0L) total else expectedSize
+                    if (now - lastEmitMs >= 150L || (resolvedTotal > 0L && downloaded >= resolvedTotal)) {
+                        lastEmitMs = now
+                        _updateState.value = AppUpdateUiState.Downloading(
+                            release = release,
+                            downloadedBytes = downloaded,
+                            totalBytes = resolvedTotal
+                        )
+                    }
+                }
+                _updateState.value = res.fold(
+                    onSuccess = { file -> AppUpdateUiState.ReadyToInstall(release, file) },
+                    onFailure = { err ->
+                        AppUpdateUiState.Error("下载失败: ${err.message ?: "网络异常"}")
+                    }
+                )
+            } catch (_: CancellationException) {
+                _updateState.value = AppUpdateUiState.Idle
+            }
+        }
+    }
+
+    fun cancelUpdateDownload() {
+        updateDownloadJob?.cancel()
+        updateDownloadJob = null
         _updateState.value = AppUpdateUiState.Idle
+    }
+
+    fun dismissUpdateState() {
+        if (_updateState.value !is AppUpdateUiState.Downloading) {
+            _updateState.value = AppUpdateUiState.Idle
+        }
     }
 
     // endregion
@@ -451,7 +545,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 onSuccess = { summary ->
                     val currentSettings = repository.settingsFlow.first()
                     QuotaSyncWorker.schedulePeriodic(app, currentSettings.refreshIntervalMinutes)
-                    updateWidgets()
+                    updateWidgetsAndBrief(currentSettings)
                     val modeText = if (mode == RestoreMode.REPLACE) "覆盖恢复" else "合并恢复"
                     _backupState.value = BackupUiState.ResultMessage(
                         "${modeText}完成：${summary.accountsRestored} 个账号、${summary.nodesRestored} 个节点、${summary.subscriptionsRestored} 个订阅"
@@ -473,16 +567,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     // endregion
 
-    private suspend fun updateWidgets() {
+    private suspend fun updateWidgetsAndBrief(overrideSettings: AppSettings? = null) {
         runCatching {
             SingleAccountWidget().updateAll(app)
             MultiAccountWidget().updateAll(app)
+        }
+        runCatching {
+            val currentSettings = overrideSettings ?: repository.settingsFlow.first()
+            val currentAccounts = repository.getAccountsWithQuotaOnce()
+            QuotaAlertManager.updatePersistentStatusBrief(
+                context = app,
+                accounts = currentAccounts,
+                enabled = currentSettings.enablePersistentStatusNotification
+            )
         }
     }
 
     override fun onCleared() {
         cancelAntigravityWebLogin()
         batchTestJob?.cancel()
+        updateDownloadJob?.cancel()
         super.onCleared()
     }
 }

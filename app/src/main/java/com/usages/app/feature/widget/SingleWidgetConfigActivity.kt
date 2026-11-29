@@ -26,7 +26,9 @@ import androidx.lifecycle.lifecycleScope
 import com.usages.app.MainActivity
 import com.usages.app.UsagesApplication
 import com.usages.app.core.database.AccountWithQuota
+import com.usages.app.core.model.AppSettings
 import com.usages.app.ui.theme.UsagesTheme
+import com.usages.app.ui.theme.resolveDarkTheme
 import kotlinx.coroutines.launch
 
 class SingleWidgetConfigActivity : ComponentActivity() {
@@ -35,10 +37,6 @@ class SingleWidgetConfigActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
-            navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT)
-        )
         setResult(RESULT_CANCELED)
 
         appWidgetId = intent?.extras?.getInt(
@@ -55,7 +53,25 @@ class SingleWidgetConfigActivity : ComponentActivity() {
         val currentBoundId = WidgetPrefsStore.getAccountId(this, appWidgetId)
 
         setContent {
-            UsagesTheme {
+            val settings by app.repository.settingsFlow.collectAsStateWithLifecycle(initialValue = AppSettings())
+            val isDarkTheme = resolveDarkTheme(settings.themeMode)
+            DisposableEffect(isDarkTheme) {
+                enableEdgeToEdge(
+                    statusBarStyle = if (isDarkTheme) {
+                        SystemBarStyle.dark(Color.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+                    },
+                    navigationBarStyle = if (isDarkTheme) {
+                        SystemBarStyle.dark(Color.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+                    }
+                )
+                onDispose {}
+            }
+
+            UsagesTheme(darkTheme = isDarkTheme) {
                 val accounts by app.repository.accountsWithQuotaFlow.collectAsStateWithLifecycle(initialValue = emptyList())
                 WidgetConfigScreen(
                     accounts = accounts,
@@ -98,8 +114,13 @@ private fun WidgetConfigScreen(
     onCancel: () -> Unit
 ) {
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.surface,
+                    titleContentColor = MaterialTheme.colorScheme.onSurface
+                ),
                 title = { Text("选择小组件绑定账号", fontWeight = FontWeight.Bold) },
                 actions = {
                     TextButton(onClick = onCancel) {

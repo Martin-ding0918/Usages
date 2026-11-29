@@ -46,7 +46,7 @@ import com.usages.app.core.database.AccountWithQuota
 import com.usages.app.core.model.*
 import com.usages.app.core.util.QuotaFormatters
 import com.usages.app.core.util.QuotaTrendAnalyzer
-import com.usages.app.ui.theme.UsagesColors
+import com.usages.app.ui.theme.UsagesThemeExtras
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import java.util.Locale
@@ -158,7 +158,7 @@ fun DashboardScreen(
                         )
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            text = "支持 Kimi Code（直连）、OpenCode Go/Zen 与 Antigravity 反重力（支持 Google 网页登录）",
+                            text = "支持 Kimi Code、DeepSeek 余额（直连）、OpenCode Go/Zen 与 Antigravity 反重力（支持 Google 网页登录）",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -447,13 +447,15 @@ private fun AccountQuotaCard(
                         )
                     }
                 }
-                IconButton(onClick = onShowTrend, modifier = Modifier.size(36.dp)) {
-                    Icon(
-                        Icons.AutoMirrored.Filled.ShowChart,
-                        contentDescription = "历史趋势",
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(20.dp)
-                    )
+                if (item.snapshot?.windows?.isNotEmpty() == true) {
+                    IconButton(onClick = onShowTrend, modifier = Modifier.size(36.dp)) {
+                        Icon(
+                            Icons.AutoMirrored.Filled.ShowChart,
+                            contentDescription = "历史趋势",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
                 }
                 IconButton(onClick = onRefresh, modifier = Modifier.size(36.dp)) {
                     Icon(Icons.Default.Refresh, contentDescription = "刷新", modifier = Modifier.size(20.dp))
@@ -491,25 +493,23 @@ private fun AccountQuotaCard(
 
             val snapshot = item.snapshot
             if (snapshot != null) {
-                Spacer(Modifier.height(14.dp))
-                snapshot.windows.forEachIndexed { idx, window ->
-                    QuotaWindowBar(
-                        window = window,
-                        trendMetrics = item.trendMetrics[window.label],
-                        nowMs = nowMs
-                    )
-                    if (idx < snapshot.windows.lastIndex) {
-                        Spacer(Modifier.height(10.dp))
+                if (snapshot.windows.isNotEmpty()) {
+                    Spacer(Modifier.height(14.dp))
+                    snapshot.windows.forEachIndexed { idx, window ->
+                        QuotaWindowBar(
+                            window = window,
+                            trendMetrics = item.trendMetrics[window.label],
+                            nowMs = nowMs
+                        )
+                        if (idx < snapshot.windows.lastIndex) {
+                            Spacer(Modifier.height(10.dp))
+                        }
                     }
                 }
 
-                if (snapshot.credits != null) {
-                    Spacer(Modifier.height(10.dp))
-                    Text(
-                        text = "余额: ${String.format(Locale.US, "%.2f", snapshot.credits.remainingAmount)} ${snapshot.credits.currency}",
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.Medium
-                    )
+                snapshot.credits?.let { credits ->
+                    Spacer(Modifier.height(12.dp))
+                    CreditBalanceBlock(credits = credits)
                 }
             } else if (item.lastError == null) {
                 Spacer(Modifier.height(10.dp))
@@ -533,11 +533,81 @@ private fun AccountQuotaCard(
 }
 
 @Composable
+private fun CreditBalanceBlock(credits: CreditBalance) {
+    val extraColors = UsagesThemeExtras.colors
+    val balanceColor = if (credits.isAvailable && credits.remainingAmount > 0.0) {
+        extraColors.healthy
+    } else {
+        extraColors.danger
+    }
+
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.65f),
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.Bottom,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column {
+                    Text(
+                        text = "可用总余额",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = QuotaFormatters.formatCreditAmount(credits.remainingAmount, credits.currency),
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = balanceColor
+                    )
+                }
+                Text(
+                    text = credits.currency.uppercase(Locale.US),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            val breakdownParts = buildList {
+                credits.toppedUpAmount?.let {
+                    add("充值 ${QuotaFormatters.formatCreditAmount(it, credits.currency)}")
+                }
+                credits.grantedAmount?.let {
+                    add("赠送 ${QuotaFormatters.formatCreditAmount(it, credits.currency)}")
+                }
+            }
+            if (breakdownParts.isNotEmpty()) {
+                Text(
+                    text = breakdownParts.joinToString("  ·  "),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            if (credits.extraCurrencies.isNotEmpty()) {
+                Text(
+                    text = "其他币种：${credits.extraCurrencies.joinToString(" · ")}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun QuotaWindowBar(
     window: QuotaWindow,
     trendMetrics: WindowTrendMetrics?,
     nowMs: Long
 ) {
+    val extraColors = UsagesThemeExtras.colors
     val remaining = (100f - window.usedPercent).coerceIn(0f, 100f)
     val barColor = quotaAccentColor(remaining)
     val burnSummary = trendMetrics?.let {
@@ -577,7 +647,7 @@ private fun QuotaWindowBar(
                 .height(8.dp)
                 .clip(RoundedCornerShape(4.dp)),
             color = barColor,
-            trackColor = UsagesColors.TrackDark,
+            trackColor = extraColors.progressTrack,
             strokeCap = StrokeCap.Round
         )
         if (!burnSummary.isNullOrBlank()) {
@@ -586,7 +656,7 @@ private fun QuotaWindowBar(
                 text = burnSummary,
                 style = MaterialTheme.typography.labelSmall,
                 color = if (trendMetrics.willDepleteBeforeReset) {
-                    UsagesColors.WarningAmber
+                    extraColors.warning
                 } else {
                     MaterialTheme.colorScheme.onSurfaceVariant
                 },
@@ -648,6 +718,7 @@ private fun AddAccountDialog(
         ProviderType.KIMI_CODE -> "粘贴 Kimi Code 专属 Coding Plan Key（非普通 API Key）"
         ProviderType.OPENCODE_GO, ProviderType.OPENCODE_ZEN -> "粘贴 OpenCode Console API Key"
         ProviderType.ANTIGRAVITY -> "推荐上方网页一键登录；也可手动粘贴导出 JSON、裸 1//... Refresh Token 或 Bearer Token"
+        ProviderType.DEEPSEEK -> "粘贴 DeepSeek 开放平台 API Key（sk-...），直连查询人民币/美元账户余额"
     }
 
     AlertDialog(
@@ -1152,7 +1223,7 @@ private fun AntigravityWebLoginSection(
                     Text(
                         text = "✓ 已成功获取 Google 授权凭证$who，直接点击下方保存即可刷新额度。",
                         style = MaterialTheme.typography.bodySmall,
-                        color = UsagesColors.HealthyGreen
+                        color = UsagesThemeExtras.colors.healthy
                     )
                 }
                 is AntigravityOAuthUiState.Error -> {

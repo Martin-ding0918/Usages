@@ -71,4 +71,17 @@ class QuotaFormattersTest {
         assertEquals("周", QuotaFormatters.shortWindowTag("7 天周限额"))
         assertEquals("月", QuotaFormatters.shortWindowTag("月限额"))
     }
+
+    @Test
+    fun formatCompactAgo_and_formatCreditAmount() {
+        val now = 1_760_000_000_000L
+        assertEquals("刚刚", QuotaFormatters.formatCompactAgo(now - 20_000L, nowMs = now))
+        assertEquals("12m前", QuotaFormatters.formatCompactAgo(now - 12 * 60_000L, nowMs = now))
+        assertEquals("3h前", QuotaFormatters.formatCompactAgo(now - 3 * 3_600_000L, nowMs = now))
+        assertEquals("2d前", QuotaFormatters.formatCompactAgo(now - 2 * 86_400_000L, nowMs = now))
+
+        assertEquals("¥110.50", QuotaFormatters.formatCreditAmount(110.5, "CNY"))
+        assertEquals("$5.00", QuotaFormatters.formatCreditAmount(5.0, "USD"))
+        assertEquals("€12.34", QuotaFormatters.formatCreditAmount(12.34, "EUR"))
+    }
 }

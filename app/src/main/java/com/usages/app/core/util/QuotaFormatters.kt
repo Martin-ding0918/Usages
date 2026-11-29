@@ -1,6 +1,7 @@
 package com.usages.app.core.util
 
 import com.usages.app.core.model.QuotaWindow
+import java.util.Locale
 import kotlin.math.max
 
 object QuotaFormatters {
@@ -43,6 +44,29 @@ object QuotaFormatters {
             diffSec < 3600 -> "${diffSec / 60} 分钟前"
             diffSec < 86_400 -> "${diffSec / 3600} 小时前"
             else -> "${diffSec / 86_400} 天前"
+        }
+    }
+
+    fun formatCompactAgo(
+        updatedAtMs: Long,
+        nowMs: Long = System.currentTimeMillis()
+    ): String {
+        val diffSec = max(0L, (nowMs - updatedAtMs) / 1000L)
+        return when {
+            diffSec < 60 -> "刚刚"
+            diffSec < 3600 -> "${diffSec / 60}m前"
+            diffSec < 86_400 -> "${diffSec / 3600}h前"
+            else -> "${diffSec / 86_400}d前"
+        }
+    }
+
+    fun formatCreditAmount(amount: Double, currency: String): String {
+        val formatted = String.format(Locale.US, "%.2f", amount)
+        return when (currency.trim().uppercase(Locale.US)) {
+            "CNY", "RMB" -> "¥$formatted"
+            "USD" -> "$$formatted"
+            "EUR" -> "€$formatted"
+            else -> "$formatted ${currency.uppercase(Locale.US)}"
         }
     }
 

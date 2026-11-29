@@ -4,6 +4,7 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <application
         android:name=".UsagesApplication"
@@ -37,6 +38,16 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".feature.widget.MultiWidgetConfigActivity"
+            android:exported="true"
+            android:label="@string/widget_multi_config_label"
+            android:theme="@style/Theme.Usages">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_CONFIGURE" />
+            </intent-filter>
+        </activity>
+
         <receiver
             android:name=".feature.widget.SingleAccountWidgetReceiver"
             android:exported="true"
@@ -64,5 +75,19 @@
         <receiver
             android:name=".worker.QuotaResetAlarmReceiver"
             android:exported="false" />
+
+        <receiver
+            android:name=".worker.QuotaQuickRefreshReceiver"
+            android:exported="false" />
+
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
     </application>
 </manifest>

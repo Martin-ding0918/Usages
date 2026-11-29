@@ -21,7 +21,7 @@ import com.usages.app.core.database.AccountWithQuota
 import com.usages.app.core.model.QuotaHistoryPoint
 import com.usages.app.core.util.QuotaFormatters
 import com.usages.app.core.util.QuotaTrendAnalyzer
-import com.usages.app.ui.theme.UsagesColors
+import com.usages.app.ui.theme.UsagesThemeExtras
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -38,6 +38,7 @@ fun QuotaTrendSheet(
     historyPoints: List<QuotaHistoryPoint>,
     onDismiss: () -> Unit
 ) {
+    val extraColors = UsagesThemeExtras.colors
     val windows = item.snapshot?.windows.orEmpty()
     val windowLabels = remember(windows, historyPoints) {
         (windows.map { it.label } + historyPoints.map { it.windowLabel }).distinct()
@@ -110,7 +111,6 @@ fun QuotaTrendSheet(
                 }
             }
 
-            // Summary metrics row
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -152,15 +152,14 @@ fun QuotaTrendSheet(
                     title = "周期预测",
                     value = forecastStr,
                     valueColor = if (activeMetrics?.willDepleteBeforeReset == true) {
-                        UsagesColors.WarningAmber
+                        extraColors.warning
                     } else {
-                        UsagesColors.HealthyGreen
+                        extraColors.healthy
                     },
                     modifier = Modifier.weight(1f)
                 )
             }
 
-            // Chart box
             Surface(
                 color = MaterialTheme.colorScheme.surfaceContainer,
                 shape = RoundedCornerShape(14.dp),
@@ -210,7 +209,6 @@ fun QuotaTrendSheet(
                         RemainingQuotaChart(
                             points = filteredPoints,
                             range = selectedRange,
-                            nowMs = nowMs,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(160.dp)
@@ -257,13 +255,15 @@ private fun MetricMiniCard(
 private fun RemainingQuotaChart(
     points: List<QuotaHistoryPoint>,
     range: TrendTimeRange,
-    nowMs: Long,
     modifier: Modifier = Modifier
 ) {
+    val extraColors = UsagesThemeExtras.colors
+    val dotHaloColor = MaterialTheme.colorScheme.surfaceContainer
+    val axisTextColor = MaterialTheme.colorScheme.onSurfaceVariant
     val minTime = points.first().recordedAtEpochMs
     val maxTime = maxOf(points.last().recordedAtEpochMs, minTime + 60_000L)
-    val lineColor = UsagesColors.SkyAccent
-    val gridColor = UsagesColors.CardBorder
+    val lineColor = extraColors.accent
+    val gridColor = extraColors.chartGrid
 
     val fmt = remember(range) { SimpleDateFormat(range.timeFormat, Locale.getDefault()) }
     val startLabel = fmt.format(Date(minTime))
@@ -277,7 +277,6 @@ private fun RemainingQuotaChart(
                 val h = size.height
                 if (w <= 0f || h <= 0f) return@Canvas
 
-                // Horizontal reference lines (100%, 50%, 0%)
                 listOf(0f, 0.5f, 1f).forEach { frac ->
                     val y = h * frac
                     drawLine(
@@ -313,7 +312,7 @@ private fun RemainingQuotaChart(
                     path = fillPath,
                     brush = Brush.verticalGradient(
                         colors = listOf(
-                            lineColor.copy(alpha = 0.30f),
+                            lineColor.copy(alpha = 0.28f),
                             lineColor.copy(alpha = 0.02f)
                         ),
                         startY = 0f,
@@ -333,7 +332,7 @@ private fun RemainingQuotaChart(
 
                 coords.forEach { offset ->
                     drawCircle(
-                        color = UsagesColors.Background,
+                        color = dotHaloColor,
                         radius = 4.dp.toPx(),
                         center = offset
                     )
@@ -345,14 +344,13 @@ private fun RemainingQuotaChart(
                 }
             }
 
-            // Y-axis percentage labels
             Column(
                 modifier = Modifier.fillMaxHeight(),
                 verticalArrangement = Arrangement.SpaceBetween
             ) {
-                Text("100%", style = MaterialTheme.typography.labelSmall, color = UsagesColors.TextSecondary.copy(alpha = 0.7f))
-                Text("50%", style = MaterialTheme.typography.labelSmall, color = UsagesColors.TextSecondary.copy(alpha = 0.7f))
-                Text("0%", style = MaterialTheme.typography.labelSmall, color = UsagesColors.TextSecondary.copy(alpha = 0.7f))
+                Text("100%", style = MaterialTheme.typography.labelSmall, color = axisTextColor.copy(alpha = 0.7f))
+                Text("50%", style = MaterialTheme.typography.labelSmall, color = axisTextColor.copy(alpha = 0.7f))
+                Text("0%", style = MaterialTheme.typography.labelSmall, color = axisTextColor.copy(alpha = 0.7f))
             }
         }
 
@@ -361,15 +359,19 @@ private fun RemainingQuotaChart(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Text(startLabel, style = MaterialTheme.typography.labelSmall, color = UsagesColors.TextSecondary)
-            Text(midLabel, style = MaterialTheme.typography.labelSmall, color = UsagesColors.TextSecondary)
-            Text(endLabel, style = MaterialTheme.typography.labelSmall, color = UsagesColors.TextSecondary)
+            Text(startLabel, style = MaterialTheme.typography.labelSmall, color = axisTextColor)
+            Text(midLabel, style = MaterialTheme.typography.labelSmall, color = axisTextColor)
+            Text(endLabel, style = MaterialTheme.typography.labelSmall, color = axisTextColor)
         }
     }
 }
 
-internal fun quotaAccentColor(remainingPercent: Float): Color = when {
-    remainingPercent >= 50f -> UsagesColors.HealthyGreen
-    remainingPercent >= 20f -> UsagesColors.WarningAmber
-    else -> UsagesColors.DangerRose
+@Composable
+internal fun quotaAccentColor(remainingPercent: Float): Color {
+    val extra = UsagesThemeExtras.colors
+    return when {
+        remainingPercent >= 50f -> extra.healthy
+        remainingPercent >= 20f -> extra.warning
+        else -> extra.danger
+    }
 }

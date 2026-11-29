@@ -7,7 +7,15 @@ enum class ProviderType(val displayName: String, val defaultDirect: Boolean) {
     KIMI_CODE("Kimi Code", defaultDirect = true),
     OPENCODE_GO("OpenCode Go", defaultDirect = false),
     OPENCODE_ZEN("OpenCode Zen", defaultDirect = false),
-    ANTIGRAVITY("Antigravity 反重力", defaultDirect = false)
+    ANTIGRAVITY("Antigravity 反重力", defaultDirect = false),
+    DEEPSEEK("DeepSeek", defaultDirect = true)
+}
+
+@Serializable
+enum class ThemeMode(val displayName: String) {
+    SYSTEM("跟随系统"),
+    LIGHT("浅色"),
+    DARK("深色")
 }
 
 @Serializable
@@ -86,7 +94,11 @@ data class ModelQuota(
 @Serializable
 data class CreditBalance(
     val remainingAmount: Double,
-    val currency: String = "USD"
+    val currency: String = "USD",
+    val grantedAmount: Double? = null,
+    val toppedUpAmount: Double? = null,
+    val isAvailable: Boolean = true,
+    val extraCurrencies: List<String> = emptyList()
 )
 
 @Serializable
@@ -105,7 +117,7 @@ sealed class QuotaException(message: String, cause: Throwable? = null) : Excepti
     class AuthExpired(message: String = "凭证无效或已过期，请重新导入") : QuotaException(message)
     class NetworkError(message: String, cause: Throwable? = null) : QuotaException(message, cause)
     class ProxyUnavailable(message: String = "请先在节点页导入并选择可用节点") : QuotaException(message)
-    class ParseError(message: String, cause: Throwable? = null) : QuotaException(message, cause)
+    class ParseError(message: String, cause: Throwable? = null) : QuotaException(message)
 }
 
 @Serializable
@@ -124,5 +136,9 @@ data class AppSettings(
     val lowQuotaAlertThresholdPercent: Int = 85,
     val enableLowQuotaAlert: Boolean = true,
     val enableResetReminder: Boolean = true,
-    val enableProxyAutoFailover: Boolean = true
+    val enableProxyAutoFailover: Boolean = true,
+    val themeMode: ThemeMode = ThemeMode.SYSTEM,
+    val widgetBackgroundOpacity: Int = 92,
+    val autoRefreshOnResumeMinutes: Int = 5,
+    val enablePersistentStatusNotification: Boolean = false
 )
