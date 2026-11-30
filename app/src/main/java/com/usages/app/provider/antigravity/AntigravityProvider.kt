@@ -1,7 +1,9 @@
 package com.usages.app.provider.antigravity
 
+import com.usages.app.BuildConfig
 import com.usages.app.core.model.*
 import com.usages.app.provider.api.QuotaProvider
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
@@ -138,6 +140,7 @@ class AntigravityProvider : QuotaProvider {
 
             throw lastError ?: QuotaException.NetworkError("Antigravity 所有配额端点均不可用")
         }.recoverCatching { err ->
+            if (err is CancellationException) throw err
             if (err is QuotaException) throw err
             throw QuotaException.NetworkError("Antigravity 节点连接失败: ${err.message}", err)
         }
@@ -695,10 +698,17 @@ class AntigravityProvider : QuotaProvider {
 
     companion object {
         const val GOOGLE_TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token"
-        const val DEFAULT_CLIENT_ID =
-            "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"
-        const val DEFAULT_CLIENT_SECRET =
-            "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"
+
+        // Allow build-time override via ANTIGRAVITY_CLIENT_ID / ANTIGRAVITY_CLIENT_SECRET env vars
+        // or Gradle properties; falls back to the public installed-app OAuth client for out-of-box login.
+        val DEFAULT_CLIENT_ID: String
+            get() = BuildConfig.ANTIGRAVITY_CLIENT_ID.ifBlank {
+                "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"
+            }
+        val DEFAULT_CLIENT_SECRET: String
+            get() = BuildConfig.ANTIGRAVITY_CLIENT_SECRET.ifBlank {
+                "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"
+            }
         const val DEFAULT_USER_AGENT = "antigravity/hub/2.17.0 darwin/arm64"
         const val DEFAULT_API_CLIENT = "google-cloud-sdk vscode_cloudshelleditor/0.1"
 

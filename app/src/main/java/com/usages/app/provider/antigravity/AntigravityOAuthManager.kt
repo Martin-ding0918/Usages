@@ -2,6 +2,8 @@ package com.usages.app.provider.antigravity
 
 import com.usages.app.core.model.QuotaException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
 import okhttp3.FormBody
@@ -134,6 +136,7 @@ object AntigravityOAuthManager {
         server.soTimeout = 2_000
 
         while (System.currentTimeMillis() < deadline && !server.isClosed) {
+            currentCoroutineContext().ensureActive()
             val client = try {
                 server.accept()
             } catch (_: SocketTimeoutException) {
@@ -315,13 +318,15 @@ object AntigravityOAuthManager {
         title: String,
         message: String
     ) {
+        val safeTitle = escapeHtml(title)
+        val safeMessage = escapeHtml(message)
         val html = """
             <!doctype html>
             <html lang="zh-CN">
             <head>
               <meta charset="utf-8" />
               <meta name="viewport" content="width=device-width, initial-scale=1" />
-              <title>$title</title>
+              <title>$safeTitle</title>
               <style>
                 body { margin:0; font-family:-apple-system,BlinkMacSystemFont,sans-serif; background:#121116; color:#f3f2f7; display:flex; min-height:100vh; align-items:center; justify-content:center; padding:24px; box-sizing:border-box; }
                 .card { max-width:420px; width:100%; background:#1d1b24; border:1px solid #302c3d; border-radius:16px; padding:28px; text-align:center; }
@@ -331,8 +336,8 @@ object AntigravityOAuthManager {
             </head>
             <body>
               <div class="card">
-                <h1>$title</h1>
-                <p>$message</p>
+                <h1>$safeTitle</h1>
+                <p>$safeMessage</p>
               </div>
             </body>
             </html>
@@ -376,6 +381,19 @@ object AntigravityOAuthManager {
         val digest = MessageDigest.getInstance("SHA-256")
             .digest(input.toByteArray(StandardCharsets.UTF_8))
         return Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
+    }
+
+    internal fun escapeHtml(raw: String): String = buildString(raw.length) {
+        for (ch in raw) {
+            when (ch) {
+                '&' -> append("&amp;")
+                '<' -> append("&lt;")
+                '>' -> append("&gt;")
+                '"' -> append("&quot;")
+                '\'' -> append("&#39;")
+                else -> append(ch)
+            }
+        }
     }
 
     private fun urlEncode(value: String): String =

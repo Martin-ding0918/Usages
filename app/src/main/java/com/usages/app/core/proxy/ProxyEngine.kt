@@ -6,6 +6,10 @@ import com.usages.app.core.model.QuotaException
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import java.io.File
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -19,7 +23,9 @@ enum class LocalProxyType {
 data class LocalProxyEndpoint(
     val host: String = "127.0.0.1",
     val port: Int,
-    val type: LocalProxyType = LocalProxyType.HTTP
+    val type: LocalProxyType = LocalProxyType.HTTP,
+    val username: String? = null,
+    val password: String? = null
 )
 
 interface ProxyEngine {
@@ -28,35 +34,70 @@ interface ProxyEngine {
         block: suspend (LocalProxyEndpoint) -> T
     ): T
 
+    suspend fun stopIfIdle()
+
     suspend fun stopNow()
 
     fun isLibboxAvailable(): Boolean
 }
 
+internal interface ProxyInstanceHandle {
+    val port: Int
+    fun isAlive(): Boolean
+    fun stop()
+}
+
 /**
- * On-demand, reference-counted process-scoped proxy engine.
+ * On-demand, reference-counted, multi-instance process-scoped proxy engine.
  * - Never acquires Android VpnService (won't disconnect user's system VPN).
- * - Direct HTTP / SOCKS5 nodes work natively without sing-box.
+ * - Maintains independent per-node instances so concurrent requests / batch latency tests
+ *   across different nodes never kill each other.
+ * - Direct HTTP (with optional Basic auth) and unauthenticated SOCKS5 nodes work natively
+ *   without sing-box; authenticated SOCKS5 nodes automatically route through sing-box when available.
  * - VLESS / VMess / Trojan / SS / Hysteria2 nodes launch bundled `libsingbox.so`
  *   from nativeLibraryDir (or fall back to `libbox.aar` when present in app/libs/).
- * - Auto-shuts down after idleTimeoutMs of inactivity; WorkManager calls stopNow() immediately in finally{}.
+ * - Auto-shuts down idle instances after idleTimeoutMs; WorkManager calls stopIfIdle() in finally{}.
  */
-class SingBoxLocalProxyEngine(
+class SingBoxLocalProxyEngine internal constructor(
     private val scope: CoroutineScope,
     private val context: Context? = null,
-    private val idleTimeoutMs: Long = 15_000L
+    private val idleTimeoutMs: Long = 15_000L,
+    private val instanceStarterOverride: (suspend (ProxyNode) -> ProxyInstanceHandle)? = null
 ) : ProxyEngine {
 
-    private val mutex = Mutex()
-    private var activeNodeId: String? = null
-    private var activePort: Int? = null
-    private var activeRefCount = 0
-    private var idleShutdownJob: Job? = null
-    private var boxServiceHandle: Any? = null
-    private var singBoxProcess: Process? = null
-    private var activeConfigFile: File? = null
+    constructor(
+        scope: CoroutineScope,
+        context: Context? = null,
+        idleTimeoutMs: Long = 15_000L
+    ) : this(scope, context, idleTimeoutMs, null)
+
+    private class ManagedInstance(
+        val handle: ProxyInstanceHandle,
+        var refCount: Int = 0,
+        var idleShutdownJob: Job? = null
+    )
+
+    private val mapMutex = Mutex()
+    private val nodeMutexes = mutableMapOf<String, Mutex>()
+    private val instances = mutableMapOf<String, ManagedInstance>()
+
+    init {
+        cleanupOrphanedConfigs()
+    }
+
+    private fun cleanupOrphanedConfigs() {
+        val cacheDir = context?.cacheDir ?: return
+        runCatching {
+            cacheDir.listFiles()?.forEach { file ->
+                if (file.isFile && file.name.startsWith("singbox-") && file.name.endsWith(".json")) {
+                    file.delete()
+                }
+            }
+        }
+    }
 
     override fun isLibboxAvailable(): Boolean {
+        if (instanceStarterOverride != null) return true
         if (findSingBoxBinary() != null) return true
         return runCatching {
             Class.forName("io.nekohasekai.libbox.Libbox")
@@ -70,120 +111,186 @@ class SingBoxLocalProxyEngine(
         return candidate.takeIf { it.exists() }
     }
 
+    private suspend fun mutexForNode(nodeId: String): Mutex = mapMutex.withLock {
+        nodeMutexes.getOrPut(nodeId) { Mutex() }
+    }
+
     override suspend fun <T> withProxy(
         node: ProxyNode,
         block: suspend (LocalProxyEndpoint) -> T
     ): T {
-        // Direct SOCKS5 / HTTP proxy nodes can be routed directly by OkHttp without launching sing-box
-        if (node.protocol == "socks" || node.protocol == "http") {
+        if (node.protocol == "http") {
+            val (user, pass) = extractOutboundAuth(node.singBoxOutboundJson)
             val endpoint = LocalProxyEndpoint(
                 host = node.host,
                 port = node.port,
-                type = if (node.protocol == "socks") LocalProxyType.SOCKS5 else LocalProxyType.HTTP
+                type = LocalProxyType.HTTP,
+                username = user,
+                password = pass
             )
             return block(endpoint)
+        }
+
+        if (node.protocol == "socks") {
+            val (user, pass) = extractOutboundAuth(node.singBoxOutboundJson)
+            val hasAuth = !user.isNullOrBlank() || !pass.isNullOrBlank()
+            if (!hasAuth || !isLibboxAvailable()) {
+                val endpoint = LocalProxyEndpoint(
+                    host = node.host,
+                    port = node.port,
+                    type = LocalProxyType.SOCKS5,
+                    username = user,
+                    password = pass
+                )
+                return block(endpoint)
+            }
+            // Authenticated SOCKS5 routes through sing-box so credentials stay isolated per node
         }
 
         val endpoint = acquireSingBox(node)
         return try {
             block(endpoint)
         } finally {
-            releaseSingBox()
-        }
-    }
-
-    private suspend fun acquireSingBox(node: ProxyNode): LocalProxyEndpoint = mutex.withLock {
-        idleShutdownJob?.cancel()
-        idleShutdownJob = null
-
-        val isRunning = (singBoxProcess?.isAlive == true) || (boxServiceHandle != null)
-        if (isRunning && activeNodeId != node.id) {
-            stopInternal()
-        } else if (!isRunning && (singBoxProcess != null || boxServiceHandle != null)) {
-            stopInternal()
-        }
-
-        if (singBoxProcess == null && boxServiceHandle == null) {
-            val port = findFreePort()
-            val configJson = buildSingBoxMixedConfig(port = port, outboundJson = node.singBoxOutboundJson)
-            val binary = findSingBoxBinary()
-            if (binary != null) {
-                startSingBoxProcess(binary, port, configJson)
-            } else {
-                boxServiceHandle = startLibboxService(configJson)
+            withContext(NonCancellable) {
+                releaseSingBox(node.id)
             }
-            activeNodeId = node.id
-            activePort = port
         }
-
-        activeRefCount++
-        LocalProxyEndpoint(
-            host = "127.0.0.1",
-            port = requireNotNull(activePort),
-            type = LocalProxyType.HTTP
-        )
     }
 
-    private suspend fun releaseSingBox() = mutex.withLock {
-        activeRefCount = (activeRefCount - 1).coerceAtLeast(0)
-        if (activeRefCount == 0) {
-            idleShutdownJob = scope.launch {
-                delay(idleTimeoutMs)
-                mutex.withLock {
-                    if (activeRefCount == 0) {
-                        stopInternal()
-                    }
+    private suspend fun acquireSingBox(node: ProxyNode): LocalProxyEndpoint {
+        val nodeLock = mutexForNode(node.id)
+        return nodeLock.withLock {
+            var managed = mapMutex.withLock { instances[node.id] }
+            if (managed != null && !managed.handle.isAlive()) {
+                managed.idleShutdownJob?.cancel()
+                runCatching { managed.handle.stop() }
+                mapMutex.withLock { instances.remove(node.id) }
+                managed = null
+            }
+
+            if (managed == null) {
+                val handle = startInstance(node)
+                managed = ManagedInstance(handle = handle, refCount = 0)
+                mapMutex.withLock { instances[node.id] = managed }
+            }
+
+            managed.idleShutdownJob?.cancel()
+            managed.idleShutdownJob = null
+            managed.refCount++
+
+            LocalProxyEndpoint(
+                host = "127.0.0.1",
+                port = managed.handle.port,
+                type = LocalProxyType.HTTP
+            )
+        }
+    }
+
+    private suspend fun releaseSingBox(nodeId: String) {
+        val nodeLock = mutexForNode(nodeId)
+        nodeLock.withLock {
+            val managed = mapMutex.withLock { instances[nodeId] } ?: return
+            managed.refCount = (managed.refCount - 1).coerceAtLeast(0)
+            if (managed.refCount == 0) {
+                managed.idleShutdownJob?.cancel()
+                managed.idleShutdownJob = scope.launch {
+                    delay(idleTimeoutMs)
+                    stopNodeIfIdle(nodeId)
                 }
             }
         }
     }
 
-    override suspend fun stopNow() = mutex.withLock {
-        idleShutdownJob?.cancel()
-        idleShutdownJob = null
-        activeRefCount = 0
-        stopInternal()
+    private suspend fun stopNodeIfIdle(nodeId: String) {
+        val nodeLock = mutexForNode(nodeId)
+        nodeLock.withLock {
+            val managed = mapMutex.withLock { instances[nodeId] } ?: return
+            if (managed.refCount == 0) {
+                managed.idleShutdownJob?.cancel()
+                managed.idleShutdownJob = null
+                runCatching { managed.handle.stop() }
+                mapMutex.withLock { instances.remove(nodeId) }
+            }
+        }
     }
 
-    private suspend fun startSingBoxProcess(binary: File, port: Int, configJson: String) =
-        withContext(Dispatchers.IO) {
-            val cacheDir = context?.cacheDir ?: File(System.getProperty("java.io.tmpdir") ?: "/tmp")
-            val cfgFile = File(cacheDir, "singbox-$port.json")
-            cfgFile.writeText(configJson)
+    override suspend fun stopIfIdle() {
+        val nodeIds = mapMutex.withLock { instances.keys.toList() }
+        for (nodeId in nodeIds) {
+            stopNodeIfIdle(nodeId)
+        }
+    }
 
-            val outputBuffer = StringBuilder()
-            val process = try {
-                ProcessBuilder(binary.absolutePath, "run", "-c", cfgFile.absolutePath)
-                    .directory(cacheDir)
-                    .redirectErrorStream(true)
-                    .start()
-            } catch (e: Exception) {
-                cfgFile.delete()
-                throw QuotaException.ProxyUnavailable("无法启动 sing-box 内核: ${e.message}")
+    override suspend fun stopNow() {
+        val nodeIds = mapMutex.withLock { instances.keys.toList() }
+        for (nodeId in nodeIds) {
+            val nodeLock = mutexForNode(nodeId)
+            nodeLock.withLock {
+                val managed = mapMutex.withLock { instances.remove(nodeId) } ?: return@withLock
+                managed.idleShutdownJob?.cancel()
+                managed.idleShutdownJob = null
+                managed.refCount = 0
+                runCatching { managed.handle.stop() }
             }
+        }
+    }
 
-            // Drain process stdout/stderr on a daemon thread so the pipe never blocks
-            Thread({
-                runCatching {
-                    process.inputStream.bufferedReader().use { reader ->
-                        var line = reader.readLine()
-                        while (line != null) {
-                            synchronized(outputBuffer) {
-                                if (outputBuffer.length < 4096) {
-                                    if (outputBuffer.isNotEmpty()) outputBuffer.append('\n')
-                                    outputBuffer.append(line)
-                                }
+    private suspend fun startInstance(node: ProxyNode): ProxyInstanceHandle {
+        instanceStarterOverride?.let { return it(node) }
+        val port = findFreePort()
+        val configJson = buildSingBoxMixedConfig(port = port, outboundJson = node.singBoxOutboundJson)
+        val binary = findSingBoxBinary()
+        return if (binary != null) {
+            startSingBoxProcess(binary, port, configJson)
+        } else {
+            startLibboxService(port, configJson)
+        }
+    }
+
+    private suspend fun startSingBoxProcess(
+        binary: File,
+        port: Int,
+        configJson: String
+    ): ProxyInstanceHandle = withContext(Dispatchers.IO) {
+        val cacheDir = context?.cacheDir ?: File(System.getProperty("java.io.tmpdir") ?: "/tmp")
+        val cfgFile = File(cacheDir, "singbox-$port.json")
+        cfgFile.writeText(configJson)
+
+        val outputBuffer = StringBuilder()
+        val process = try {
+            ProcessBuilder(binary.absolutePath, "run", "-c", cfgFile.absolutePath)
+                .directory(cacheDir)
+                .redirectErrorStream(true)
+                .start()
+        } catch (e: Exception) {
+            cfgFile.delete()
+            throw QuotaException.ProxyUnavailable("无法启动 sing-box 内核: ${e.message}")
+        }
+
+        // Drain process stdout/stderr on a daemon thread so the pipe never blocks
+        Thread({
+            runCatching {
+                process.inputStream.bufferedReader().use { reader ->
+                    var line = reader.readLine()
+                    while (line != null) {
+                        synchronized(outputBuffer) {
+                            if (outputBuffer.length < 4096) {
+                                if (outputBuffer.isNotEmpty()) outputBuffer.append('\n')
+                                outputBuffer.append(line)
                             }
-                            line = reader.readLine()
                         }
+                        line = reader.readLine()
                     }
                 }
-            }, "singbox-log-$port").apply { isDaemon = true }.start()
+            }
+        }, "singbox-log-$port").apply { isDaemon = true }.start()
 
-            // Wait up to 5 seconds for 127.0.0.1:<port> to accept TCP connections
-            val deadline = System.currentTimeMillis() + 5_000L
-            var ready = false
+        // Wait up to 5 seconds for 127.0.0.1:<port> to accept TCP connections
+        val deadline = System.currentTimeMillis() + 5_000L
+        var ready = false
+        try {
             while (System.currentTimeMillis() < deadline) {
+                currentCoroutineContext().ensureActive()
                 if (!process.isAlive) {
                     break
                 }
@@ -199,22 +306,36 @@ class SingBoxLocalProxyEngine(
                 }
                 delay(50)
             }
-
-            if (!ready) {
-                runCatching { process.destroyForcibly() }
-                cfgFile.delete()
-                val errLog = synchronized(outputBuffer) { outputBuffer.toString().trim() }
-                val detail = errLog.lineSequence().lastOrNull { it.isNotBlank() }
-                    ?: if (!process.isAlive) "进程异常退出 (exit=${runCatching { process.exitValue() }.getOrNull()})" else "监听端口超时"
-                throw QuotaException.ProxyUnavailable("启动 sing-box 失败: $detail")
-            }
-
-            singBoxProcess = process
-            activeConfigFile = cfgFile
+        } catch (ce: CancellationException) {
+            runCatching { process.destroyForcibly() }
+            runCatching { cfgFile.delete() }
+            throw ce
         }
 
-    private fun startLibboxService(configJson: String): Any {
-        return try {
+        if (!ready) {
+            runCatching { process.destroyForcibly() }
+            runCatching { cfgFile.delete() }
+            val errLog = synchronized(outputBuffer) { outputBuffer.toString().trim() }
+            val detail = errLog.lineSequence().lastOrNull { it.isNotBlank() }
+                ?: if (!process.isAlive) "进程异常退出 (exit=${runCatching { process.exitValue() }.getOrNull()})" else "监听端口超时"
+            throw QuotaException.ProxyUnavailable("启动 sing-box 失败: $detail")
+        }
+
+        object : ProxyInstanceHandle {
+            override val port: Int = port
+            override fun isAlive(): Boolean = process.isAlive
+            override fun stop() {
+                runCatching { process.destroy() }
+                runCatching {
+                    if (process.isAlive) process.destroyForcibly()
+                }
+                runCatching { cfgFile.delete() }
+            }
+        }
+    }
+
+    private fun startLibboxService(port: Int, configJson: String): ProxyInstanceHandle {
+        val service = try {
             val libboxClass = Class.forName("io.nekohasekai.libbox.Libbox")
             val platformInterfaceClass = Class.forName("io.nekohasekai.libbox.PlatformInterface")
             val newServiceMethod = libboxClass.getMethod(
@@ -222,10 +343,10 @@ class SingBoxLocalProxyEngine(
                 String::class.java,
                 platformInterfaceClass
             )
-            val service = newServiceMethod.invoke(null, configJson, null)
+            val svc = newServiceMethod.invoke(null, configJson, null)
                 ?: throw QuotaException.ProxyUnavailable("libbox 初始化失败")
-            service.javaClass.getMethod("start").invoke(service)
-            service
+            svc.javaClass.getMethod("start").invoke(svc)
+            svc
         } catch (e: ClassNotFoundException) {
             throw QuotaException.ProxyUnavailable(
                 "当前安装包未内置 sing-box 内核，请使用 GitHub Actions 重新编译安装包，或使用 SOCKS5/HTTP 节点"
@@ -233,31 +354,28 @@ class SingBoxLocalProxyEngine(
         } catch (e: Exception) {
             throw QuotaException.ProxyUnavailable("启动本地代理失败: ${e.cause?.message ?: e.message}")
         }
-    }
 
-    private fun stopInternal() {
-        val proc = singBoxProcess
-        if (proc != null) {
-            runCatching { proc.destroy() }
-            runCatching {
-                if (proc.isAlive) proc.destroyForcibly()
+        return object : ProxyInstanceHandle {
+            private var closed = false
+            override val port: Int = port
+            override fun isAlive(): Boolean = !closed
+            override fun stop() {
+                if (!closed) {
+                    closed = true
+                    runCatching { service.javaClass.getMethod("close").invoke(service) }
+                }
             }
         }
-        singBoxProcess = null
-
-        activeConfigFile?.let { runCatching { it.delete() } }
-        activeConfigFile = null
-
-        val handle = boxServiceHandle
-        if (handle != null) {
-            runCatching { handle.javaClass.getMethod("close").invoke(handle) }
-        }
-        boxServiceHandle = null
-        activeNodeId = null
-        activePort = null
     }
 
     private fun findFreePort(): Int = ServerSocket(0).use { it.localPort }
+
+    internal fun extractOutboundAuth(outboundJson: String): Pair<String?, String?> = runCatching {
+        val obj = json.parseToJsonElement(outboundJson) as? JsonObject ?: return null to null
+        val user = (obj["username"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+        val pass = (obj["password"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+        user to pass
+    }.getOrDefault(null to null)
 
     internal fun buildSingBoxMixedConfig(port: Int, outboundJson: String): String = """
         {
@@ -296,4 +414,8 @@ class SingBoxLocalProxyEngine(
           }
         }
     """.trimIndent()
+
+    companion object {
+        private val json = Json { ignoreUnknownKeys = true }
+    }
 }

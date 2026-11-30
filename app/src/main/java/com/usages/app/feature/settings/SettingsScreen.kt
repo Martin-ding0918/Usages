@@ -713,8 +713,9 @@ private fun ExportBackupPassphraseDialog(
 ) {
     var pass1 by remember { mutableStateOf("") }
     var pass2 by remember { mutableStateOf("") }
+    val minLen = com.usages.app.core.backup.BackupCrypto.MIN_PASSPHRASE_LENGTH
     val mismatch = pass2.isNotEmpty() && pass1 != pass2
-    val valid = pass1.length >= 4 && pass1 == pass2
+    val valid = pass1.length >= minLen && pass1 == pass2
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -722,14 +723,14 @@ private fun ExportBackupPassphraseDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "请牢记此密码，恢复备份时需要用同一密码解密（至少 4 位）。",
+                    text = "请牢记此密码，恢复备份时需要用同一密码解密（至少 $minLen 位）。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 OutlinedTextField(
                     value = pass1,
                     onValueChange = { pass1 = it },
-                    label = { Text("输入密码（至少 4 位）") },
+                    label = { Text("输入密码（至少 $minLen 位）") },
                     visualTransformation = PasswordVisualTransformation(),
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()

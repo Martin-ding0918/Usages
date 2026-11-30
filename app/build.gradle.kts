@@ -21,6 +21,13 @@ val hasReleaseSigning = !releaseKeystorePath.isNullOrBlank() &&
     !releaseKeyPassword.isNullOrBlank() &&
     file(releaseKeystorePath).exists()
 
+val antigravityClientId = System.getenv("ANTIGRAVITY_CLIENT_ID")
+    ?: providers.gradleProperty("ANTIGRAVITY_CLIENT_ID").orNull
+    ?: ""
+val antigravityClientSecret = System.getenv("ANTIGRAVITY_CLIENT_SECRET")
+    ?: providers.gradleProperty("ANTIGRAVITY_CLIENT_SECRET").orNull
+    ?: ""
+
 android {
     namespace = "com.usages.app"
     compileSdk = 35
@@ -29,8 +36,11 @@ android {
         applicationId = "com.usages.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6
-        versionName = "1.4.1"
+        versionCode = 7
+        versionName = "1.4.2"
+
+        buildConfigField("String", "ANTIGRAVITY_CLIENT_ID", "\"${antigravityClientId.replace("\"", "\\\"")}\"")
+        buildConfigField("String", "ANTIGRAVITY_CLIENT_SECRET", "\"${antigravityClientSecret.replace("\"", "\\\"")}\"")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

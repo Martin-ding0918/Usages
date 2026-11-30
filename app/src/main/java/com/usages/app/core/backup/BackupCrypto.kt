@@ -57,7 +57,7 @@ object BackupCrypto {
     private const val IV_BYTES = 12
     private const val KEY_BITS = 256
     private const val GCM_TAG_BITS = 128
-    private const val MIN_PASSPHRASE_LENGTH = 4
+    const val MIN_PASSPHRASE_LENGTH = 6
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -137,8 +137,12 @@ object BackupCrypto {
 
     private fun deriveAesKey(passphrase: String, salt: ByteArray, iterations: Int): SecretKeySpec {
         val spec = PBEKeySpec(passphrase.toCharArray(), salt, iterations, KEY_BITS)
-        val factory = SecretKeyFactory.getInstance(EncryptedBackupEnvelope.KDF_ALGORITHM)
-        val encoded = factory.generateSecret(spec).encoded
-        return SecretKeySpec(encoded, "AES")
+        return try {
+            val factory = SecretKeyFactory.getInstance(EncryptedBackupEnvelope.KDF_ALGORITHM)
+            val encoded = factory.generateSecret(spec).encoded
+            SecretKeySpec(encoded, "AES")
+        } finally {
+            spec.clearPassword()
+        }
     }
 }

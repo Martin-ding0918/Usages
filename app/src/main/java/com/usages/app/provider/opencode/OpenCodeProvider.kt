@@ -2,6 +2,7 @@ package com.usages.app.provider.opencode
 
 import com.usages.app.core.model.*
 import com.usages.app.provider.api.QuotaProvider
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
@@ -61,50 +62,53 @@ class OpenCodeProvider(
                 parseResponse(account, body)
             }
         }.recoverCatching { err ->
+            if (err is CancellationException) throw err
             if (err is QuotaException) throw err
             throw QuotaException.NetworkError("OpenCode 节点连接失败: ${err.message}", err)
         }
     }
 
     internal fun parseResponse(account: AccountConfig, rawJson: String): ProviderQuotaSnapshot {
-        val root = runCatching { json.parseToJsonElement(rawJson).jsonObject }
-            .getOrElse { throw QuotaException.ParseError("OpenCode 响应解析失败", it) }
+        val root = runCatching {
+            json.parseToJsonElement(rawJson) as? JsonObject
+                ?: throw IllegalArgumentException("Expected JSON object")
+        }.getOrElse { throw QuotaException.ParseError("OpenCode 响应解析失败", it) }
 
-        val data = root["usage"]?.jsonObject
-            ?: root["data"]?.jsonObject
+        val data = (root["usage"] as? JsonObject)
+            ?: (root["data"] as? JsonObject)
             ?: root
-        val planName = root["plan"]?.jsonPrimitive?.contentOrNull
-            ?: root["planType"]?.jsonPrimitive?.contentOrNull
-            ?: data["plan"]?.jsonPrimitive?.contentOrNull
-            ?: data["tier"]?.jsonPrimitive?.contentOrNull
+        val planName = (root["plan"] as? JsonPrimitive)?.contentOrNull
+            ?: (root["planType"] as? JsonPrimitive)?.contentOrNull
+            ?: (data["plan"] as? JsonPrimitive)?.contentOrNull
+            ?: (data["tier"] as? JsonPrimitive)?.contentOrNull
             ?: if (providerType == ProviderType.OPENCODE_GO) "OpenCode Go" else "OpenCode Zen"
 
         val windows = mutableListOf<QuotaWindow>()
-        (data["rolling"]?.jsonObject ?: data["five_hour"]?.jsonObject)?.let { w ->
+        ((data["rolling"] as? JsonObject) ?: (data["five_hour"] as? JsonObject))?.let { w ->
             windows.add(parseWindow("5 小时滚动窗口", w))
         }
-        data["weekly"]?.jsonObject?.let { w ->
+        (data["weekly"] as? JsonObject)?.let { w ->
             windows.add(parseWindow("本周限额", w))
         }
-        data["monthly"]?.jsonObject?.let { w ->
+        (data["monthly"] as? JsonObject)?.let { w ->
             windows.add(parseWindow("本月总额", w))
         }
 
         // Also accept generic windows array
         if (windows.isEmpty()) {
-            data["windows"]?.jsonArray?.forEach { elem ->
-                val obj = elem.jsonObject
-                val label = obj["label"]?.jsonPrimitive?.contentOrNull
-                    ?: obj["window"]?.jsonPrimitive?.contentOrNull
+            (data["windows"] as? JsonArray)?.forEach { elem ->
+                val obj = elem as? JsonObject ?: return@forEach
+                val label = (obj["label"] as? JsonPrimitive)?.contentOrNull
+                    ?: (obj["window"] as? JsonPrimitive)?.contentOrNull
                     ?: "窗口限额"
                 windows.add(parseWindow(label, obj))
             }
         }
 
-        val balance = root["balance"]?.jsonPrimitive?.doubleOrNull
-            ?: data["balance"]?.jsonPrimitive?.doubleOrNull
-            ?: data["credits_remaining"]?.jsonPrimitive?.doubleOrNull
-            ?: data["credits"]?.jsonObject?.get("remaining")?.jsonPrimitive?.doubleOrNull
+        val balance = (root["balance"] as? JsonPrimitive)?.doubleOrNull
+            ?: (data["balance"] as? JsonPrimitive)?.doubleOrNull
+            ?: (data["credits_remaining"] as? JsonPrimitive)?.doubleOrNull
+            ?: ((data["credits"] as? JsonObject)?.get("remaining") as? JsonPrimitive)?.doubleOrNull
         val credits = balance?.let { CreditBalance(remainingAmount = it, currency = "USD") }
 
         return ProviderQuotaSnapshot(
@@ -119,12 +123,12 @@ class OpenCodeProvider(
     }
 
     private fun parseWindow(label: String, obj: JsonObject): QuotaWindow {
-        val usedPct = obj["percent"]?.jsonPrimitive?.floatOrNull
-            ?: obj["used_percent"]?.jsonPrimitive?.floatOrNull
-            ?: obj["utilization"]?.jsonPrimitive?.floatOrNull?.let { if (it <= 1f) it * 100f else it }
+        val usedPct = (obj["percent"] as? JsonPrimitive)?.floatOrNull
+            ?: (obj["used_percent"] as? JsonPrimitive)?.floatOrNull
+            ?: (obj["utilization"] as? JsonPrimitive)?.floatOrNull?.let { if (it <= 1f) it * 100f else it }
             ?: run {
-                val used = obj["used"]?.jsonPrimitive?.doubleOrNull
-                val limit = obj["limit"]?.jsonPrimitive?.doubleOrNull
+                val used = (obj["used"] as? JsonPrimitive)?.doubleOrNull
+                val limit = (obj["limit"] as? JsonPrimitive)?.doubleOrNull
                 if (used != null && limit != null && limit > 0) ((used / limit) * 100.0).toFloat() else 0f
             }
         val resetMs = parseEpochMs(
@@ -138,7 +142,7 @@ class OpenCodeProvider(
     }
 
     private fun parseEpochMs(el: JsonElement?): Long? {
-        val prim = el?.jsonPrimitive ?: return null
+        val prim = el as? JsonPrimitive ?: return null
         prim.longOrNull?.let { raw ->
             return if (raw < 10_000_000_000L) raw * 1000L else raw
         }

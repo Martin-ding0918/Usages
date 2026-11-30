@@ -3,6 +3,7 @@ package com.usages.app.provider.deepseek
 import com.usages.app.core.model.*
 import com.usages.app.core.util.QuotaFormatters
 import com.usages.app.provider.api.QuotaProvider
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
@@ -47,18 +48,23 @@ class DeepSeekProvider : QuotaProvider {
                 }
                 parseBalanceResponse(account, bodyStr)
             }
+        }.recoverCatching { err ->
+            if (err is CancellationException) throw err
+            if (err is QuotaException) throw err
+            throw QuotaException.NetworkError("DeepSeek 连接失败: ${err.message}", err)
         }
     }
 
     internal fun parseBalanceResponse(account: AccountConfig, bodyStr: String): ProviderQuotaSnapshot {
         val root = try {
-            json.parseToJsonElement(bodyStr).jsonObject
+            json.parseToJsonElement(bodyStr) as? JsonObject
+                ?: throw IllegalArgumentException("Expected JSON object")
         } catch (e: Exception) {
             throw QuotaException.ParseError("DeepSeek 返回了无法解析的 JSON", e)
         }
 
-        val isAvailable = root["is_available"]?.jsonPrimitive?.booleanOrNull ?: true
-        val balanceInfos = root["balance_infos"]?.jsonArray.orEmpty()
+        val isAvailable = (root["is_available"] as? JsonPrimitive)?.booleanOrNull ?: true
+        val balanceInfos = (root["balance_infos"] as? JsonArray).orEmpty()
             .mapNotNull { it as? JsonObject }
 
         if (balanceInfos.isEmpty()) {
@@ -76,14 +82,17 @@ class DeepSeekProvider : QuotaProvider {
         }
 
         val parsedEntries = balanceInfos.map { entry ->
-            val currency = entry["currency"]?.jsonPrimitive?.contentOrNull?.uppercase() ?: "CNY"
-            val total = entry["total_balance"]?.jsonPrimitive?.contentOrNull?.toDoubleOrNull()
-                ?: entry["total_balance"]?.jsonPrimitive?.doubleOrNull
+            val currency = (entry["currency"] as? JsonPrimitive)?.contentOrNull?.uppercase() ?: "CNY"
+            val totalPrim = entry["total_balance"] as? JsonPrimitive
+            val total = totalPrim?.contentOrNull?.toDoubleOrNull()
+                ?: totalPrim?.doubleOrNull
                 ?: 0.0
-            val granted = entry["granted_balance"]?.jsonPrimitive?.contentOrNull?.toDoubleOrNull()
-                ?: entry["granted_balance"]?.jsonPrimitive?.doubleOrNull
-            val toppedUp = entry["topped_up_balance"]?.jsonPrimitive?.contentOrNull?.toDoubleOrNull()
-                ?: entry["topped_up_balance"]?.jsonPrimitive?.doubleOrNull
+            val grantedPrim = entry["granted_balance"] as? JsonPrimitive
+            val granted = grantedPrim?.contentOrNull?.toDoubleOrNull()
+                ?: grantedPrim?.doubleOrNull
+            val toppedUpPrim = entry["topped_up_balance"] as? JsonPrimitive
+            val toppedUp = toppedUpPrim?.contentOrNull?.toDoubleOrNull()
+                ?: toppedUpPrim?.doubleOrNull
             BalanceEntry(currency, total, granted, toppedUp)
         }
 

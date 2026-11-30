@@ -20,6 +20,17 @@ import com.usages.app.core.model.AccountConfig
 import com.usages.app.core.model.AppSettings
 import com.usages.app.core.model.ProviderQuotaSnapshot
 import com.usages.app.core.util.QuotaFormatters
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+
+@Serializable
+private data class PersistedResetAlarm(
+    val accountId: String,
+    val accountLabel: String,
+    val windowLabel: String,
+    val triggerAtMs: Long
+)
 
 object QuotaAlertManager {
 
@@ -28,7 +39,9 @@ object QuotaAlertManager {
     const val CHANNEL_STATUS_BRIEF = "usages_status_brief"
 
     private const val PREFS_ALARMS = "usages_alarm_registry"
+    private const val ALARM_META_PREFIX = "alarm_meta_"
     private const val STATUS_BRIEF_NOTIF_ID = 9002
+    private val json = Json { ignoreUnknownKeys = true }
 
     fun hasNotificationPermission(context: Context): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true
@@ -67,13 +80,13 @@ object QuotaAlertManager {
         manager.createNotificationChannel(briefChannel)
     }
 
-    fun evaluateAndNotify(
+    suspend fun evaluateAndNotify(
         context: Context,
         account: AccountConfig,
         snapshot: ProviderQuotaSnapshot,
         settings: AppSettings,
         notifiedWindows: Map<String, Long>,
-        onNotifiedWindowsUpdated: (Map<String, Long>) -> Unit
+        onNotifiedWindowsUpdated: suspend (Map<String, Long>) -> Unit
     ) {
         val now = System.currentTimeMillis()
         val updatedNotified = notifiedWindows.toMutableMap()
@@ -232,7 +245,42 @@ object QuotaAlertManager {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerAtMs, pi)
-        rememberAlarmCode(context, accountId, requestCode)
+        rememberAlarmCode(
+            context = context,
+            accountId = accountId,
+            requestCode = requestCode,
+            meta = PersistedResetAlarm(
+                accountId = accountId,
+                accountLabel = accountLabel,
+                windowLabel = windowLabel,
+                triggerAtMs = triggerAtMs
+            )
+        )
+    }
+
+    fun reschedulePersistedAlarms(context: Context) {
+        val prefs = context.getSharedPreferences(PREFS_ALARMS, Context.MODE_PRIVATE)
+        val now = System.currentTimeMillis()
+        val editor = prefs.edit()
+        var dirty = false
+        for ((key, value) in prefs.all) {
+            if (!key.startsWith(ALARM_META_PREFIX)) continue
+            val raw = value as? String ?: continue
+            val meta = runCatching { json.decodeFromString<PersistedResetAlarm>(raw) }.getOrNull()
+            if (meta == null || meta.triggerAtMs <= now) {
+                editor.remove(key)
+                dirty = true
+            } else {
+                scheduleResetAlarm(
+                    context = context,
+                    accountId = meta.accountId,
+                    accountLabel = meta.accountLabel,
+                    windowLabel = meta.windowLabel,
+                    triggerAtMs = meta.triggerAtMs
+                )
+            }
+        }
+        if (dirty) editor.apply()
     }
 
     fun cancelAccountAlarms(context: Context, accountId: String) {
@@ -244,7 +292,9 @@ object QuotaAlertManager {
             .toMutableSet()
         codes += ("reset_$accountId").hashCode()
 
+        val editor = prefs.edit().remove(key)
         codes.forEach { requestCode ->
+            editor.remove("$ALARM_META_PREFIX$requestCode")
             val intent = Intent(context, QuotaResetAlarmReceiver::class.java)
             val pi = PendingIntent.getBroadcast(
                 context,
@@ -257,16 +307,23 @@ object QuotaAlertManager {
                 pi.cancel()
             }
         }
-        prefs.edit().remove(key).apply()
+        editor.apply()
     }
 
-    private fun rememberAlarmCode(context: Context, accountId: String, requestCode: Int) {
+    private fun rememberAlarmCode(
+        context: Context,
+        accountId: String,
+        requestCode: Int,
+        meta: PersistedResetAlarm
+    ) {
         val prefs = context.getSharedPreferences(PREFS_ALARMS, Context.MODE_PRIVATE)
         val key = "alarms_$accountId"
         val existing = prefs.getStringSet(key, emptySet()).orEmpty().toMutableSet()
-        if (existing.add(requestCode.toString())) {
-            prefs.edit().putStringSet(key, existing).apply()
-        }
+        existing.add(requestCode.toString())
+        prefs.edit()
+            .putStringSet(key, existing)
+            .putString("$ALARM_META_PREFIX$requestCode", json.encodeToString(meta))
+            .apply()
     }
 
     fun sendTestNotification(context: Context): Boolean {
@@ -331,5 +388,14 @@ class QuotaResetAlarmReceiver : BroadcastReceiver() {
 class QuotaQuickRefreshReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         QuotaSyncWorker.enqueueOneTime(context, force = true)
+    }
+}
+
+class QuotaBootReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val action = intent.action ?: return
+        if (action == Intent.ACTION_BOOT_COMPLETED || action == Intent.ACTION_MY_PACKAGE_REPLACED) {
+            QuotaAlertManager.reschedulePersistedAlarms(context)
+        }
     }
 }

@@ -67,9 +67,7 @@ class UsagesApplication : Application() {
                     settings = settings,
                     notifiedWindows = notifiedWindows,
                     onNotifiedWindowsUpdated = { updatedMap ->
-                        appScope.launch {
-                            repository.markNotifiedWindows(account.accountId, updatedMap)
-                        }
+                        repository.markNotifiedWindows(account.accountId, updatedMap)
                     }
                 )
             },

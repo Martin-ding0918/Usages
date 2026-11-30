@@ -21,6 +21,13 @@
 -keepclasseswithmembers class com.usages.app.core.backup.** {
     kotlinx.serialization.KSerializer serializer(...);
 }
+-keep,includedescriptorclasses class com.usages.app.worker.**$$serializer { *; }
+-keepclassmembers class com.usages.app.worker.** {
+    *** Companion;
+}
+-keepclasseswithmembers class com.usages.app.worker.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}
 
 # sing-box libbox JNI
 -keep class io.nekohasekai.libbox.** { *; }

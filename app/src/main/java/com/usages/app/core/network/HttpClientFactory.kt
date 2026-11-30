@@ -5,6 +5,7 @@ import androidx.webkit.ProxyController
 import androidx.webkit.WebViewFeature
 import com.usages.app.core.proxy.LocalProxyEndpoint
 import com.usages.app.core.proxy.LocalProxyType
+import okhttp3.Credentials
 import okhttp3.OkHttpClient
 import java.net.InetSocketAddress
 import java.net.Proxy
@@ -24,6 +25,18 @@ class HttpClientFactory(private val baseClient: OkHttpClient = OkHttpClient()) {
                 LocalProxyType.HTTP -> Proxy.Type.HTTP
             }
             builder.proxy(Proxy(proxyType, InetSocketAddress(endpoint.host, endpoint.port)))
+            if (endpoint.type == LocalProxyType.HTTP && !endpoint.username.isNullOrBlank()) {
+                val credential = Credentials.basic(endpoint.username, endpoint.password.orEmpty())
+                builder.proxyAuthenticator { _, response ->
+                    if (response.request.header("Proxy-Authorization") != null) {
+                        null
+                    } else {
+                        response.request.newBuilder()
+                            .header("Proxy-Authorization", credential)
+                            .build()
+                    }
+                }
+            }
         } else {
             builder.proxy(Proxy.NO_PROXY)
         }

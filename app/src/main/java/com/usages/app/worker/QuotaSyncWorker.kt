@@ -6,6 +6,7 @@ import androidx.work.*
 import com.usages.app.UsagesApplication
 import com.usages.app.feature.widget.MultiAccountWidget
 import com.usages.app.feature.widget.SingleAccountWidget
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import java.util.concurrent.TimeUnit
 
@@ -30,11 +31,13 @@ class QuotaSyncWorker(
                 enabled = settings.enablePersistentStatusNotification
             )
             Result.success()
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: Exception) {
             Result.retry()
         } finally {
-            // Immediately release embedded proxy core when background sync completes
-            app.proxyEngine.stopNow()
+            // Only release idle proxy instances so any active foreground request is never interrupted
+            app.proxyEngine.stopIfIdle()
         }
     }
 

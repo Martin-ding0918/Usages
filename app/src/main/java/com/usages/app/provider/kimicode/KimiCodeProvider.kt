@@ -2,6 +2,7 @@ package com.usages.app.provider.kimicode
 
 import com.usages.app.core.model.*
 import com.usages.app.provider.api.QuotaProvider
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
@@ -50,6 +51,7 @@ class KimiCodeProvider : QuotaProvider {
                 parseUsageResponse(account, body)
             }
         }.recoverCatching { err ->
+            if (err is CancellationException) throw err
             if (err is QuotaException) throw err
             throw QuotaException.NetworkError("Kimi Code 连接失败: ${err.message}", err)
         }

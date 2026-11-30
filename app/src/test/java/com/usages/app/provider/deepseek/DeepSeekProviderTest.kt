@@ -100,4 +100,15 @@ class DeepSeekProviderTest {
         assertFalse(snap.credits!!.isAvailable)
         assertEquals(0.0, snap.credits!!.remainingAmount, 0.001)
     }
+
+    @Test
+    fun parseBalanceResponse_handlesNullFieldsAndRejectsNonObject() {
+        val withNulls = """{"is_available": null, "balance_infos": null}"""
+        val snap = provider.parseBalanceResponse(sampleAccount, withNulls)
+        assertEquals("API 余额可用", snap.planName)
+        assertEquals(0.0, snap.credits!!.remainingAmount, 0.001)
+
+        val err = runCatching { provider.parseBalanceResponse(sampleAccount, "[]") }.exceptionOrNull()
+        assertTrue(err is com.usages.app.core.model.QuotaException.ParseError)
+    }
 }

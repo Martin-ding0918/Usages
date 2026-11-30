@@ -30,6 +30,15 @@ object NodeUriParser {
         val trimmed = rawText.removePrefix("\uFEFF").trim()
         if (trimmed.isEmpty()) return emptyList()
 
+        val parsed = parseBatchInternal(trimmed, subscriptionUrl)
+        return if (subscriptionUrl.isNullOrBlank()) {
+            parsed
+        } else {
+            assignDeterministicSubscriptionIds(parsed, subscriptionUrl)
+        }
+    }
+
+    private fun parseBatchInternal(trimmed: String, subscriptionUrl: String?): List<ProxyNode> {
         // 1. Sing-box JSON subscription
         if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
             val fromJson = parseSingBoxJson(trimmed, subscriptionUrl)
@@ -64,6 +73,21 @@ object NodeUriParser {
 
         // 5. Fallback: try line-by-line URI parsing anyway
         return parseUriLines(trimmed, subscriptionUrl)
+    }
+
+    private fun assignDeterministicSubscriptionIds(
+        nodes: List<ProxyNode>,
+        subscriptionUrl: String
+    ): List<ProxyNode> {
+        val seenCounts = mutableMapOf<String, Int>()
+        return nodes.map { node ->
+            val fingerprint = "$subscriptionUrl|${node.protocol}|${node.host}|${node.port}|${node.name}"
+            val occurrence = seenCounts[fingerprint] ?: 0
+            seenCounts[fingerprint] = occurrence + 1
+            val seed = if (occurrence == 0) fingerprint else "$fingerprint#$occurrence"
+            val stableId = UUID.nameUUIDFromBytes(seed.toByteArray(StandardCharsets.UTF_8)).toString()
+            node.copy(id = stableId)
+        }
     }
 
     private fun parseUriLines(text: String, subscriptionUrl: String?): List<ProxyNode> {

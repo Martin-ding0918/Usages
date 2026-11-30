@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.*
 import androidx.datastore.preferences.preferencesDataStore
+import androidx.room.withTransaction
 import com.usages.app.BuildConfig
 import com.usages.app.core.model.*
 import com.usages.app.core.network.HttpClientFactory
@@ -112,8 +113,8 @@ class UsagesRepository(
         list.map { it.toDomain() }
     }
 
-    private val recentHistoryFlow: Flow<List<QuotaHistoryPoint>> =
-        historyDao.observeSince(System.currentTimeMillis() - HISTORY_RETENTION_MS).map { rows ->
+    private val allHistoryFlow: Flow<List<QuotaHistoryPoint>> =
+        historyDao.observeAll().map { rows ->
             rows.map { it.toDomain() }
         }
 
@@ -121,13 +122,16 @@ class UsagesRepository(
         accountDao.observeEnabled(),
         snapshotDao.observeAll(),
         nodeDao.observeAll(),
-        recentHistoryFlow
+        allHistoryFlow
     ) { accounts, snapshots, nodes, history ->
         val snapMap = snapshots.associateBy { it.accountId }
         val nodeMap = nodes.associateBy { it.id }
         val defaultNode = nodes.firstOrNull { it.isDefault }
-        val historyByAccount = history.groupBy { it.accountId }
         val nowMs = System.currentTimeMillis()
+        val retentionCutoffMs = nowMs - HISTORY_RETENTION_MS
+        val historyByAccount = history
+            .filter { it.recordedAtEpochMs >= retentionCutoffMs }
+            .groupBy { it.accountId }
 
         accounts.map { accEntity ->
             val account = accEntity.toDomain()
@@ -257,23 +261,50 @@ class UsagesRepository(
     suspend fun importNodesFromText(rawText: String, subscriptionUrl: String? = null): Int {
         val parsed = NodeUriParser.parseBatch(rawText, subscriptionUrl)
         if (parsed.isEmpty()) return 0
-        val existingDefault = nodeDao.getDefault()
-        val preservedDefaultId = existingDefault?.id
-        if (subscriptionUrl != null) {
-            nodeDao.deleteBySubscription(subscriptionUrl)
-        }
-        val currentDefaultAfterDelete = nodeDao.getDefault()
-        val entities = parsed.mapIndexed { index, node ->
-            val shouldBeDefault = if (currentDefaultAfterDelete == null) {
-                (preservedDefaultId != null && node.id == preservedDefaultId) ||
-                    (index == 0 && parsed.none { it.id == preservedDefaultId })
+        return database.withTransaction {
+            val existingDefault = nodeDao.getDefault()
+            val preservedDefaultId = existingDefault?.id
+
+            // Preserve existing node IDs (and measured latencies) when refreshing a subscription
+            // so both isDefault and RoutePolicy.SpecificNode bindings remain intact.
+            val reconciled = if (subscriptionUrl != null) {
+                val existingSubNodes = nodeDao.getBySubscription(subscriptionUrl)
+                val byFullKey = existingSubNodes
+                    .groupBy { "${it.protocol}|${it.host}|${it.port}|${it.name}" }
+                    .mapValues { it.value.toMutableList() }
+                val byName = existingSubNodes
+                    .groupBy { it.name }
+                    .mapValues { it.value.toMutableList() }
+
+                val matched = parsed.map { node ->
+                    val fullKey = "${node.protocol}|${node.host}|${node.port}|${node.name}"
+                    val prev = byFullKey[fullKey]?.removeFirstOrNull()
+                        ?: byName[node.name]?.removeFirstOrNull()
+                    if (prev != null) {
+                        node.copy(id = prev.id, lastLatencyMs = prev.lastLatencyMs)
+                    } else {
+                        node
+                    }
+                }
+                nodeDao.deleteBySubscription(subscriptionUrl)
+                matched
             } else {
-                false
+                parsed
             }
-            node.copy(isDefault = shouldBeDefault).toEntity()
+
+            val currentDefaultAfterDelete = nodeDao.getDefault()
+            val entities = reconciled.mapIndexed { index, node ->
+                val shouldBeDefault = if (currentDefaultAfterDelete == null) {
+                    (preservedDefaultId != null && node.id == preservedDefaultId) ||
+                        (index == 0 && reconciled.none { it.id == preservedDefaultId })
+                } else {
+                    false
+                }
+                node.copy(isDefault = shouldBeDefault).toEntity()
+            }
+            nodeDao.upsertAll(entities)
+            entities.size
         }
-        nodeDao.upsertAll(entities)
-        return entities.size
     }
 
     suspend fun importSubscriptionUrl(
@@ -363,8 +394,8 @@ class UsagesRepository(
         node: ProxyNode,
         testUrl: String = "https://www.googleapis.com/generate_204"
     ): Result<Int> = withContext(Dispatchers.IO) {
-        runCatching {
-            proxyEngine.withProxy(node) { endpoint ->
+        try {
+            val latency = proxyEngine.withProxy(node) { endpoint ->
                 val client = httpClientFactory.create(endpoint)
                 val start = System.currentTimeMillis()
                 val req = Request.Builder().url(testUrl).head().build()
@@ -373,12 +404,15 @@ class UsagesRepository(
                         error("HTTP ${resp.code}")
                     }
                 }
-                val latency = (System.currentTimeMillis() - start).toInt().coerceAtLeast(1)
-                nodeDao.updateLatency(node.id, latency)
-                latency
+                (System.currentTimeMillis() - start).toInt().coerceAtLeast(1)
             }
-        }.onFailure {
+            nodeDao.updateLatency(node.id, latency)
+            Result.success(latency)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Throwable) {
             nodeDao.updateLatency(node.id, null)
+            Result.failure(err)
         }
     }
 
@@ -599,7 +633,7 @@ class UsagesRepository(
         routePolicy: RoutePolicy,
         block: suspend (OkHttpClient) -> T
     ): Result<T> = when (routePolicy) {
-        is RoutePolicy.Direct -> runCatching {
+        is RoutePolicy.Direct -> runCatchingNonCancellable {
             block(httpClientFactory.create(null))
         }
         is RoutePolicy.SpecificNode -> {
@@ -607,7 +641,7 @@ class UsagesRepository(
             if (node == null) {
                 Result.failure(QuotaException.ProxyUnavailable("指定的独享节点已不存在，请编辑账号重新选择"))
             } else {
-                runCatching {
+                runCatchingNonCancellable {
                     proxyEngine.withProxy(node) { endpoint ->
                         block(httpClientFactory.create(endpoint))
                     }
@@ -620,7 +654,7 @@ class UsagesRepository(
             if (primaryNode == null) {
                 Result.failure(QuotaException.ProxyUnavailable("请先在「节点」页导入并设置默认节点"))
             } else {
-                val primaryResult = runCatching {
+                val primaryResult = runCatchingNonCancellable {
                     proxyEngine.withProxy(primaryNode) { endpoint ->
                         block(httpClientFactory.create(endpoint))
                     }
@@ -629,7 +663,7 @@ class UsagesRepository(
                 if (primaryResult.isSuccess || firstError == null || !shouldAttemptFailover(firstError)) {
                     primaryResult
                 } else {
-                    val autoFailover = runCatching { settingsFlow.first().enableProxyAutoFailover }
+                    val autoFailover = runCatchingNonCancellable { settingsFlow.first().enableProxyAutoFailover }
                         .getOrDefault(true)
                     if (!autoFailover) {
                         primaryResult
@@ -639,7 +673,7 @@ class UsagesRepository(
                             .take(MAX_FAILOVER_NODES)
                         var finalResult: Result<T> = primaryResult
                         for (backup in backups) {
-                            val attempt = runCatching {
+                            val attempt = runCatchingNonCancellable {
                                 proxyEngine.withProxy(backup) { endpoint ->
                                     block(httpClientFactory.create(endpoint))
                                 }
@@ -661,7 +695,17 @@ class UsagesRepository(
         }
     }
 
+    private suspend fun <T> runCatchingNonCancellable(block: suspend () -> T): Result<T> =
+        try {
+            Result.success(block())
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+
     private fun shouldAttemptFailover(err: Throwable): Boolean = when (err) {
+        is CancellationException,
         is QuotaException.AuthExpired,
         is QuotaException.ParseError -> false
         else -> true

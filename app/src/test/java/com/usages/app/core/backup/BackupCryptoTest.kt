@@ -85,7 +85,7 @@ class BackupCryptoTest {
 
     @Test
     fun encrypt_rejectsShortPassphrase() {
-        val result = runCatching { BackupCrypto.encrypt(samplePayload(), "123") }
-        assertTrue(result.isFailure)
+        assertTrue(runCatching { BackupCrypto.encrypt(samplePayload(), "123") }.isFailure)
+        assertTrue(runCatching { BackupCrypto.encrypt(samplePayload(), "12345") }.isFailure)
     }
 }

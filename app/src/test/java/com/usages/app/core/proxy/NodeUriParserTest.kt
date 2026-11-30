@@ -122,4 +122,20 @@ class NodeUriParserTest {
         assertEquals("vless", nodes[0].protocol)
         assertTrue(nodes[0].singBoxOutboundJson.contains("\"tag\":\"proxy\""))
     }
+
+    @Test
+    fun subscriptionBatchProducesDeterministicIdsAcrossRefreshes() {
+        val raw = listOf(
+            "trojan://p1@a.example.com:443#NodeA",
+            "trojan://p2@b.example.com:443#NodeB",
+            "trojan://p1@a.example.com:443#NodeA"
+        ).joinToString("\n")
+
+        val first = NodeUriParser.parseBatch(raw, subscriptionUrl = "https://sub.example.com/list")
+        val second = NodeUriParser.parseBatch(raw, subscriptionUrl = "https://sub.example.com/list")
+
+        assertEquals(3, first.size)
+        assertEquals(first.map { it.id }, second.map { it.id })
+        assertEquals(3, first.map { it.id }.toSet().size)
+    }
 }

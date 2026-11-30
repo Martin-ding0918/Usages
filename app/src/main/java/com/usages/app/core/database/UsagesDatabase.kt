@@ -91,6 +91,9 @@ interface ProxyNodeDao {
     @Query("DELETE FROM proxy_nodes WHERE id = :nodeId")
     suspend fun deleteById(nodeId: String)
 
+    @Query("SELECT * FROM proxy_nodes WHERE subscriptionUrl = :url")
+    suspend fun getBySubscription(url: String): List<ProxyNodeEntity>
+
     @Query("DELETE FROM proxy_nodes WHERE subscriptionUrl = :url")
     suspend fun deleteBySubscription(url: String)
 
@@ -181,6 +184,9 @@ interface QuotaSnapshotDao {
 
 @Dao
 interface QuotaHistoryDao {
+    @Query("SELECT * FROM quota_history ORDER BY recordedAtEpochMs ASC")
+    fun observeAll(): Flow<List<QuotaHistoryEntity>>
+
     @Query("SELECT * FROM quota_history WHERE recordedAtEpochMs >= :sinceEpochMs ORDER BY recordedAtEpochMs ASC")
     fun observeSince(sinceEpochMs: Long): Flow<List<QuotaHistoryEntity>>
 

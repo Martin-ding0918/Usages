@@ -1,5 +1,6 @@
 package com.usages.app.core.backup
 
+import androidx.room.withTransaction
 import com.usages.app.BuildConfig
 import com.usages.app.core.database.*
 import com.usages.app.core.model.AccountConfig
@@ -122,80 +123,104 @@ class BackupManager(
                 val nodeDao = database.proxyNodeDao()
                 val subscriptionDao = database.subscriptionDao()
 
-                if (mode == RestoreMode.REPLACE) {
-                    val existingAccounts = accountDao.getAll()
-                    existingAccounts.forEach { acc ->
-                        credentialStore.deleteSecret(acc.credentialKey)
-                        onAccountCleared(acc.accountId)
-                    }
-                    accountDao.deleteAll()
-                    snapshotDao.deleteAll()
-                    historyDao.deleteAll()
-                    nodeDao.deleteAll()
-                    subscriptionDao.deleteAll()
+                val previousAccounts = if (mode == RestoreMode.REPLACE) accountDao.getAll() else emptyList()
+                val existingById = if (mode == RestoreMode.MERGE) {
+                    accountDao.getAll().associateBy { it.accountId }
+                } else {
+                    emptyMap()
                 }
 
-                // Restore subscriptions
-                if (payload.subscriptions.isNotEmpty()) {
-                    subscriptionDao.upsertAll(
-                        payload.subscriptions.map { sub ->
-                            SubscriptionEntity(
-                                url = sub.url,
-                                name = sub.name,
-                                viaDefaultNode = sub.viaDefaultNode,
-                                lastUpdatedEpochMs = sub.lastUpdatedEpochMs,
-                                nodeCount = sub.nodeCount,
-                                lastError = sub.lastError
-                            )
-                        }
-                    )
-                }
-
-                // Restore proxy nodes (preserve existing default in MERGE mode if already set)
-                if (payload.nodes.isNotEmpty()) {
-                    val existingDefault = if (mode == RestoreMode.MERGE) nodeDao.getDefault() else null
-                    val nodeEntities = payload.nodes.map { n ->
-                        ProxyNodeEntity(
-                            id = n.id,
-                            name = n.name,
-                            protocol = n.protocol,
-                            host = n.host,
-                            port = n.port,
-                            rawUri = n.rawUri,
-                            singBoxOutboundJson = n.singBoxOutboundJson,
-                            subscriptionUrl = n.subscriptionUrl,
-                            isDefault = if (existingDefault != null) false else n.isDefault,
-                            lastLatencyMs = n.lastLatencyMs
-                        )
-                    }
-                    nodeDao.upsertAll(nodeEntities)
-                }
-
-                // Restore accounts & re-encrypt credentials into local Tink Keystore
-                var nextSortOrder = if (mode == RestoreMode.MERGE) accountDao.getMaxSortOrder() + 1 else 0
-                payload.accounts.forEach { item ->
-                    val existing = accountDao.getById(item.config.accountId)
-                    val credKey = existing?.credentialKey ?: item.config.credentialKey.ifBlank {
+                // Resolve credential keys and persist new/updated secrets first so a Keystore
+                // failure never leaves the database partially wiped.
+                val resolvedCredKeys = payload.accounts.map { item ->
+                    val existing = existingById[item.config.accountId]
+                    existing?.credentialKey ?: item.config.credentialKey.ifBlank {
                         "cred_${item.config.accountId}"
                     }
-                    credentialStore.saveSecret(credKey, item.credential)
-                    val sortOrder = when {
-                        mode == RestoreMode.REPLACE -> item.config.sortOrder
-                        existing != null -> existing.sortOrder
-                        else -> nextSortOrder++
+                }
+                payload.accounts.forEachIndexed { idx, item ->
+                    credentialStore.saveSecret(resolvedCredKeys[idx], item.credential)
+                }
+
+                database.withTransaction {
+                    if (mode == RestoreMode.REPLACE) {
+                        accountDao.deleteAll()
+                        snapshotDao.deleteAll()
+                        historyDao.deleteAll()
+                        nodeDao.deleteAll()
+                        subscriptionDao.deleteAll()
                     }
-                    accountDao.upsert(
-                        AccountEntity(
-                            accountId = item.config.accountId,
-                            providerType = item.config.providerType.name,
-                            label = item.config.label,
-                            routePolicyJson = json.encodeToString(item.config.routePolicy),
-                            credentialKey = credKey,
-                            customEndpoint = item.config.customEndpoint,
-                            isEnabled = item.config.isEnabled,
-                            sortOrder = sortOrder
+
+                    // Restore subscriptions
+                    if (payload.subscriptions.isNotEmpty()) {
+                        subscriptionDao.upsertAll(
+                            payload.subscriptions.map { sub ->
+                                SubscriptionEntity(
+                                    url = sub.url,
+                                    name = sub.name,
+                                    viaDefaultNode = sub.viaDefaultNode,
+                                    lastUpdatedEpochMs = sub.lastUpdatedEpochMs,
+                                    nodeCount = sub.nodeCount,
+                                    lastError = sub.lastError
+                                )
+                            }
                         )
-                    )
+                    }
+
+                    // Restore proxy nodes (preserve existing default in MERGE mode if already set)
+                    if (payload.nodes.isNotEmpty()) {
+                        val existingDefault = if (mode == RestoreMode.MERGE) nodeDao.getDefault() else null
+                        val nodeEntities = payload.nodes.map { n ->
+                            ProxyNodeEntity(
+                                id = n.id,
+                                name = n.name,
+                                protocol = n.protocol,
+                                host = n.host,
+                                port = n.port,
+                                rawUri = n.rawUri,
+                                singBoxOutboundJson = n.singBoxOutboundJson,
+                                subscriptionUrl = n.subscriptionUrl,
+                                isDefault = if (existingDefault != null) false else n.isDefault,
+                                lastLatencyMs = n.lastLatencyMs
+                            )
+                        }
+                        nodeDao.upsertAll(nodeEntities)
+                    }
+
+                    // Restore accounts
+                    var nextSortOrder = if (mode == RestoreMode.MERGE) accountDao.getMaxSortOrder() + 1 else 0
+                    payload.accounts.forEachIndexed { idx, item ->
+                        val existing = existingById[item.config.accountId]
+                        val credKey = resolvedCredKeys[idx]
+                        val sortOrder = when {
+                            mode == RestoreMode.REPLACE -> item.config.sortOrder
+                            existing != null -> existing.sortOrder
+                            else -> nextSortOrder++
+                        }
+                        accountDao.upsert(
+                            AccountEntity(
+                                accountId = item.config.accountId,
+                                providerType = item.config.providerType.name,
+                                label = item.config.label,
+                                routePolicyJson = json.encodeToString(item.config.routePolicy),
+                                credentialKey = credKey,
+                                customEndpoint = item.config.customEndpoint,
+                                isEnabled = item.config.isEnabled,
+                                sortOrder = sortOrder
+                            )
+                        )
+                    }
+                }
+
+                // Clean up obsolete credentials and alarms only after the transaction commits
+                if (mode == RestoreMode.REPLACE) {
+                    val activeCredKeys = resolvedCredKeys.toSet()
+                    previousAccounts.forEach { acc ->
+                        if (acc.credentialKey !in activeCredKeys) {
+                            credentialStore.deleteSecret(acc.credentialKey)
+                        }
+                        onAccountCleared(acc.accountId)
+                    }
                 }
 
                 // Restore settings

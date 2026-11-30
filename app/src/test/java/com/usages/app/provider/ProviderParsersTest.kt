@@ -290,4 +290,33 @@ class ProviderParsersTest {
         assertEquals("Claude/GPT · 周限额", snap.windows[3].label)
         assertNotNull(snap.windows[3].resetAtEpochMs)
     }
+
+    @Test
+    fun openCodeHandlesNullAndUnexpectedFieldTypesGracefully() {
+        val provider = OpenCodeProvider(ProviderType.OPENCODE_GO)
+        val account = AccountConfig("acc7", ProviderType.OPENCODE_GO, "OpenCode", RoutePolicy.DefaultNode, "k7")
+        val withNulls = """
+            {
+              "plan": null,
+              "usage": null,
+              "rolling": null,
+              "windows": [null, "unexpected", {"label": "5h", "percent": 40}],
+              "balance": null
+            }
+        """.trimIndent()
+        val snap = provider.parseResponse(account, withNulls)
+        assertEquals("OpenCode Go", snap.planName)
+        assertEquals(1, snap.windows.size)
+        assertEquals(40f, snap.windows[0].usedPercent, 0.01f)
+        assertNull(snap.credits)
+
+        val badResult = runCatching { provider.parseResponse(account, "[1,2,3]") }
+        assertTrue(badResult.exceptionOrNull() is com.usages.app.core.model.QuotaException.ParseError)
+    }
+
+    @Test
+    fun antigravityOAuthEscapesHtmlInCallbackPage() {
+        val escaped = AntigravityOAuthManager.escapeHtml("""<script>alert("x&'y")</script>""")
+        assertEquals("&lt;script&gt;alert(&quot;x&amp;&#39;y&quot;)&lt;/script&gt;", escaped)
+    }
 }
