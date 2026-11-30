@@ -1,4 +1,4 @@
-name: Android Build & Release
+﻿name: Android Build & Release
 
 on:
   push:
@@ -35,8 +35,10 @@ jobs:
       - name: Download sing-box Android Core (v1.14.6, arm64-v8a)
         run: |
           SING_BOX_VERSION="1.14.6"
+          SING_BOX_SHA256="9546a19b387173321b86a165099bed3f8d0f77302c1339e4dfd01e3fed9387f6"
           mkdir -p app/src/main/jniLibs/arm64-v8a /tmp/sing-box
           curl -fSL "https://github.com/SagerNet/sing-box/releases/download/v${SING_BOX_VERSION}/sing-box-${SING_BOX_VERSION}-android-arm64.tar.gz" -o /tmp/sing-box/arm64.tar.gz
+          echo "${SING_BOX_SHA256}  /tmp/sing-box/arm64.tar.gz" | sha256sum -c -
           tar -xzf /tmp/sing-box/arm64.tar.gz -C /tmp/sing-box
           cp "/tmp/sing-box/sing-box-${SING_BOX_VERSION}-android-arm64/sing-box" app/src/main/jniLibs/arm64-v8a/libsingbox.so
           chmod +x app/src/main/jniLibs/arm64-v8a/libsingbox.so
@@ -191,11 +193,15 @@ jobs:
           # 截断前先保留完整副本供 GitHub Release 复用，避免 Release 正文被 Telegram 长度限制截断
           cp "$OUT" "$RELEASE_NOTES"
 
-          if [ "$(wc -c < "$OUT")" -gt 2600 ]; then
-            head -c 2500 "$OUT" > "$OUT.cut"
-            printf '\n…（摘要过长，完整内容见 Release 说明）\n' >> "$OUT.cut"
-            mv "$OUT.cut" "$OUT"
-          fi
+          # 按字符数安全截断（避免 head -c 切断多字节 UTF-8 中文字符）
+          python3 - "$OUT" <<'PY'
+          import sys
+          path = sys.argv[1]
+          text = open(path, encoding="utf-8").read()
+          if len(text) > 800:
+              cut = text[:760].rstrip() + "\n…（摘要过长，完整内容见 Release 说明）\n"
+              open(path, "w", encoding="utf-8").write(cut)
+          PY
 
           # 文本版（日志/备用）与 HTML 版（实际发送）。
           # Telegram HTML 模式只要求转义 & < >；CHANGELOG 里的 ** ` ( ) 都是安全的。
@@ -247,12 +253,18 @@ jobs:
             printf '%s\n' "$SUMMARY"
           } > "$CAP"
 
-          # Telegram 的 1024 字符上限按「解析后」文本计，标签本身也占长度预算，
-          # 这里按字节粗算留足余量；超限则退回纯文件发送。
-          LEN=$(wc -c < "$CAP")
-          echo "caption size: $LEN bytes"
-          if [ "$LEN" -gt 3800 ]; then
-            echo "::warning::Caption too long (${LEN}B), sending file without caption"
+          # Telegram 的 1024 字符上限按「解析 HTML 实体并去除标签后」的 UTF-16 长度计；
+          # 精确计算并留余量（<= 1000），超限则退回纯文件 + 单独摘要消息。
+          LEN=$(python3 - "$CAP" <<'PY'
+          import html, re, sys
+          raw = open(sys.argv[1], encoding="utf-8").read()
+          plain = html.unescape(re.sub(r"<[^>]+>", "", raw))
+          print(len(plain.encode("utf-16-le")) // 2)
+          PY
+          )
+          echo "caption length: $LEN UTF-16 chars"
+          if [ "$LEN" -gt 1000 ]; then
+            echo "::warning::Caption too long (${LEN} chars), sending file without caption"
             curl -sS --fail-with-body \
               -F "chat_id=$TG_TO" \
               -F "document=@$APK_PATH" \
