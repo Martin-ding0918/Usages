@@ -12,13 +12,10 @@ import java.time.Instant
 
 /**
  * Kimi Code (Moonshot AI Coding Plan) provider.
- * Defaults to RoutePolicy.Direct so domestic users query directly without proxy overhead.
  * Supports Coding Plan API key (Authorization: Bearer <key>) or Cookie session.
  */
 class KimiCodeProvider : QuotaProvider {
     override val providerType: ProviderType = ProviderType.KIMI_CODE
-    override val defaultRoutePolicy: RoutePolicy = RoutePolicy.Direct
-
     private val json = Json { ignoreUnknownKeys = true }
 
     override suspend fun fetchQuota(

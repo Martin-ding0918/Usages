@@ -29,11 +29,6 @@
     kotlinx.serialization.KSerializer serializer(...);
 }
 
-# sing-box libbox JNI
--keep class io.nekohasekai.libbox.** { *; }
--keep interface io.nekohasekai.libbox.** { *; }
--dontwarn io.nekohasekai.libbox.**
-
 # Room
 -keep class * extends androidx.room.RoomDatabase
 -keep @androidx.room.Entity class *

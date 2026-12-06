@@ -18,7 +18,7 @@ class AppUpdateCheckerTest {
     }
 
     @Test
-    fun parseLatestReleaseJson_prefersSignedArm64ReleaseApk() {
+    fun parseLatestReleaseJson_prefersSignedUniversalReleaseApk() {
         val sampleJson = """
             {
               "tag_name": "v1.2.0",
@@ -27,19 +27,19 @@ class AppUpdateCheckerTest {
               "html_url": "https://github.com/Martin-ding0918/Usages/releases/tag/v1.2.0",
               "assets": [
                 {
-                  "name": "Usages-v1.2.0-arm64-debug.apk",
+                  "name": "Usages-v1.2.0-universal-debug.apk",
                   "size": 40000000,
                   "browser_download_url": "https://example.com/debug.apk"
                 },
                 {
-                  "name": "Usages-v1.2.0-arm64-release-unsigned.apk",
+                  "name": "Usages-v1.2.0-universal-release-unsigned.apk",
                   "size": 28000000,
                   "browser_download_url": "https://example.com/unsigned.apk"
                 },
                 {
-                  "name": "Usages-v1.2.0-arm64-release.apk",
+                  "name": "Usages-v1.2.0-universal-release.apk",
                   "size": 28500000,
-                  "browser_download_url": "https://example.com/arm64-release.apk"
+                  "browser_download_url": "https://example.com/universal-release.apk"
                 }
               ]
             }
@@ -49,8 +49,8 @@ class AppUpdateCheckerTest {
         assertEquals("v1.2.0", info.versionTag)
         assertEquals("Usages v1.2.0", info.releaseTitle)
         assertEquals("Release notes here", info.releaseNotes)
-        assertEquals("Usages-v1.2.0-arm64-release.apk", info.apkName)
-        assertEquals("https://example.com/arm64-release.apk", info.apkDownloadUrl)
+        assertEquals("Usages-v1.2.0-universal-release.apk", info.apkName)
+        assertEquals("https://example.com/universal-release.apk", info.apkDownloadUrl)
         assertEquals(28500000L, info.apkSizeBytes)
     }
 }

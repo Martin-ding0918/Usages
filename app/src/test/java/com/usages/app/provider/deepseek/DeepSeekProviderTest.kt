@@ -2,7 +2,6 @@ package com.usages.app.provider.deepseek
 
 import com.usages.app.core.model.AccountConfig
 import com.usages.app.core.model.ProviderType
-import com.usages.app.core.model.RoutePolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -16,7 +15,6 @@ class DeepSeekProviderTest {
         accountId = "ds-1",
         providerType = ProviderType.DEEPSEEK,
         label = "DeepSeek 主号",
-        routePolicy = RoutePolicy.Direct,
         credentialKey = "cred_ds-1"
     )
 

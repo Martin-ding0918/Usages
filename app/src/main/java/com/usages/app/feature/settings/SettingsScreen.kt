@@ -13,6 +13,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.FileUpload
@@ -51,6 +52,7 @@ fun SettingsScreen(
     hasNotificationPermission: Boolean,
     updateState: AppUpdateUiState,
     backupState: BackupUiState,
+    onNavigateBack: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
     onUpdateSettings: (AppSettings) -> Unit,
     onCheckForUpdate: () -> Unit,
@@ -140,7 +142,12 @@ fun SettingsScreen(
                     containerColor = MaterialTheme.colorScheme.surface,
                     titleContentColor = MaterialTheme.colorScheme.onSurface
                 ),
-                title = { Text("设置", fontWeight = FontWeight.Bold) }
+                title = { Text("设置", fontWeight = FontWeight.Bold) },
+                navigationIcon = {
+                    IconButton(onClick = onNavigateBack) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
+                    }
+                }
             )
         }
     ) { innerPadding ->
@@ -194,8 +201,8 @@ fun SettingsScreen(
                 )
             }
 
-            // Section 2: Sync & Proxy
-            SettingsSectionCard(title = "同步与代理") {
+            // Section 2: Sync
+            SettingsSectionCard(title = "同步与刷新") {
                 Text("后台定时刷新频率", style = MaterialTheme.typography.labelLarge)
                 val intervals = listOf(30L to "每 30 分钟", 60L to "每 1 小时", 120L to "每 2 小时", 0L to "仅手动刷新")
                 FlowRow(
@@ -226,27 +233,6 @@ fun SettingsScreen(
                             label = { Text(label) }
                         )
                     }
-                }
-
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                        Text("默认节点故障自动切换")
-                        Text(
-                            "使用「全局默认节点」的账号请求失败时，自动按延迟顺位尝试最多 3 个备用节点",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    Switch(
-                        checked = settings.enableProxyAutoFailover,
-                        onCheckedChange = { onUpdateSettings(settings.copy(enableProxyAutoFailover = it)) }
-                    )
                 }
             }
 
@@ -384,7 +370,7 @@ fun SettingsScreen(
             // Section 4: Encrypted Backup & Restore
             SettingsSectionCard(title = "加密备份与恢复") {
                 Text(
-                    text = "使用自定义口令（PBKDF2 + AES-256-GCM）导出账号凭证、订阅链接、节点与设置到本地 .usages 文件，换机或重装可一键还原。",
+                    text = "使用自定义口令（PBKDF2 + AES-256-GCM）导出账号凭证与设置到本地 .usages 文件，换机或重装可一键还原。旧版备份中的节点、订阅和反重力账号会被忽略。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -442,7 +428,7 @@ fun SettingsScreen(
             // Section 5: System Battery & Widgets
             SettingsSectionCard(title = "省电白名单与小组件排查") {
                 Text(
-                    text = "如果桌面小组件长时间未自动刷新，可将本应用加入系统电池优化白名单（后台代理内核仅按需短暂拉起，不常驻耗电）。",
+                    text = "如果桌面小组件长时间未自动刷新，可将本应用加入系统电池优化白名单。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -472,7 +458,7 @@ fun SettingsScreen(
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            text = "Build ${BuildConfig.VERSION_CODE} · arm64-v8a",
+                            text = "Build ${BuildConfig.VERSION_CODE}",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -634,7 +620,7 @@ fun SettingsScreen(
                             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                         }
                         Text(
-                            text = "$progressText（如直连较慢将自动切换代理节点）",
+                            text = progressText,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -813,12 +799,17 @@ private fun RestoreBackupConfirmDialog(
                 )
                 Text(
                     text = "• 导出时间：$exportedAtStr（v${preview.appVersion}）\n" +
-                        "• 订阅账号：${preview.accountCount} 个\n" +
-                        "• 代理节点：${preview.nodeCount} 个\n" +
-                        "• 保存订阅：${preview.subscriptionCount} 个",
+                        "• 可恢复账号：${preview.accountCount} 个",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                if (preview.ignoredAccountCount > 0) {
+                    Text(
+                        text = "旧备份中有 ${preview.ignoredAccountCount} 个反重力账号，将被忽略；其他账号可正常恢复。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
                 Text(
                     text = "「合并恢复」会保留当前已有数据并追加/更新；「覆盖恢复」会先清空现有数据再完整还原。",
                     style = MaterialTheme.typography.bodySmall,

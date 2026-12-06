@@ -1,41 +1,17 @@
 package com.usages.app.core.database
 
 import android.content.Context
+import android.database.sqlite.SQLiteDatabase
 import androidx.room.*
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
-
-@Entity(tableName = "proxy_nodes")
-data class ProxyNodeEntity(
-    @PrimaryKey val id: String,
-    val name: String,
-    val protocol: String,
-    val host: String,
-    val port: Int,
-    val rawUri: String,
-    val singBoxOutboundJson: String,
-    val subscriptionUrl: String?,
-    val isDefault: Boolean,
-    val lastLatencyMs: Int?
-)
-
-@Entity(tableName = "subscriptions")
-data class SubscriptionEntity(
-    @PrimaryKey val url: String,
-    val name: String,
-    val viaDefaultNode: Boolean,
-    val lastUpdatedEpochMs: Long?,
-    val nodeCount: Int,
-    val lastError: String?
-)
 
 @Entity(tableName = "accounts")
 data class AccountEntity(
     @PrimaryKey val accountId: String,
     val providerType: String,
     val label: String,
-    val routePolicyJson: String,
     val credentialKey: String,
     val customEndpoint: String?,
     val isEnabled: Boolean,
@@ -61,69 +37,9 @@ data class QuotaHistoryEntity(
     val accountId: String,
     val windowLabel: String,
     val usedPercent: Float,
-    val resetAtEpochMs: Long?,
+    val resetAtEpochMs: Long? = null,
     val recordedAtEpochMs: Long
 )
-
-@Dao
-interface ProxyNodeDao {
-    @Query("SELECT * FROM proxy_nodes ORDER BY isDefault DESC, COALESCE(lastLatencyMs, 999999) ASC")
-    fun observeAll(): Flow<List<ProxyNodeEntity>>
-
-    @Query("SELECT * FROM proxy_nodes ORDER BY isDefault DESC, COALESCE(lastLatencyMs, 999999) ASC")
-    suspend fun getAll(): List<ProxyNodeEntity>
-
-    @Query("SELECT * FROM proxy_nodes WHERE id = :id LIMIT 1")
-    suspend fun getById(id: String): ProxyNodeEntity?
-
-    @Query("SELECT * FROM proxy_nodes WHERE isDefault = 1 LIMIT 1")
-    suspend fun getDefault(): ProxyNodeEntity?
-
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsertAll(nodes: List<ProxyNodeEntity>)
-
-    @Query("UPDATE proxy_nodes SET isDefault = CASE WHEN id = :nodeId THEN 1 ELSE 0 END")
-    suspend fun setDefaultNode(nodeId: String)
-
-    @Query("UPDATE proxy_nodes SET lastLatencyMs = :latencyMs WHERE id = :nodeId")
-    suspend fun updateLatency(nodeId: String, latencyMs: Int?)
-
-    @Query("DELETE FROM proxy_nodes WHERE id = :nodeId")
-    suspend fun deleteById(nodeId: String)
-
-    @Query("SELECT * FROM proxy_nodes WHERE subscriptionUrl = :url")
-    suspend fun getBySubscription(url: String): List<ProxyNodeEntity>
-
-    @Query("DELETE FROM proxy_nodes WHERE subscriptionUrl = :url")
-    suspend fun deleteBySubscription(url: String)
-
-    @Query("DELETE FROM proxy_nodes")
-    suspend fun deleteAll()
-}
-
-@Dao
-interface SubscriptionDao {
-    @Query("SELECT * FROM subscriptions ORDER BY COALESCE(lastUpdatedEpochMs, 0) DESC, name ASC")
-    fun observeAll(): Flow<List<SubscriptionEntity>>
-
-    @Query("SELECT * FROM subscriptions")
-    suspend fun getAll(): List<SubscriptionEntity>
-
-    @Query("SELECT * FROM subscriptions WHERE url = :url LIMIT 1")
-    suspend fun getByUrl(url: String): SubscriptionEntity?
-
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsert(subscription: SubscriptionEntity)
-
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsertAll(subscriptions: List<SubscriptionEntity>)
-
-    @Query("DELETE FROM subscriptions WHERE url = :url")
-    suspend fun deleteByUrl(url: String)
-
-    @Query("DELETE FROM subscriptions")
-    suspend fun deleteAll()
-}
 
 @Dao
 interface AccountDao {
@@ -213,20 +129,21 @@ interface QuotaHistoryDao {
     suspend fun deleteAll()
 }
 
+data class LegacyRemovedAccount(
+    val accountId: String,
+    val credentialKey: String
+)
+
 @Database(
     entities = [
-        ProxyNodeEntity::class,
-        SubscriptionEntity::class,
         AccountEntity::class,
         QuotaSnapshotEntity::class,
         QuotaHistoryEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 abstract class UsagesDatabase : RoomDatabase() {
-    abstract fun proxyNodeDao(): ProxyNodeDao
-    abstract fun subscriptionDao(): SubscriptionDao
     abstract fun accountDao(): AccountDao
     abstract fun quotaSnapshotDao(): QuotaSnapshotDao
     abstract fun quotaHistoryDao(): QuotaHistoryDao
@@ -286,13 +203,67 @@ abstract class UsagesDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("DELETE FROM quota_snapshots WHERE accountId IN (SELECT accountId FROM accounts WHERE providerType = 'ANTIGRAVITY')")
+                db.execSQL("DELETE FROM quota_history WHERE accountId IN (SELECT accountId FROM accounts WHERE providerType = 'ANTIGRAVITY')")
+                db.execSQL(
+                    """
+                    CREATE TABLE `accounts_direct` (
+                        `accountId` TEXT NOT NULL,
+                        `providerType` TEXT NOT NULL,
+                        `label` TEXT NOT NULL,
+                        `credentialKey` TEXT NOT NULL,
+                        `customEndpoint` TEXT,
+                        `isEnabled` INTEGER NOT NULL,
+                        `sortOrder` INTEGER NOT NULL,
+                        PRIMARY KEY(`accountId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    INSERT INTO `accounts_direct` (
+                        `accountId`, `providerType`, `label`, `credentialKey`, `customEndpoint`, `isEnabled`, `sortOrder`
+                    )
+                    SELECT `accountId`, `providerType`, `label`, `credentialKey`, `customEndpoint`, `isEnabled`, `sortOrder`
+                    FROM `accounts`
+                    WHERE `providerType` != 'ANTIGRAVITY'
+                    """.trimIndent()
+                )
+                db.execSQL("DROP TABLE `accounts`")
+                db.execSQL("ALTER TABLE `accounts_direct` RENAME TO `accounts`")
+                db.execSQL("DROP TABLE IF EXISTS `proxy_nodes`")
+                db.execSQL("DROP TABLE IF EXISTS `subscriptions`")
+            }
+        }
+
+        fun readLegacyAntigravityAccounts(context: Context): List<LegacyRemovedAccount> {
+            val file = context.getDatabasePath("usages.db")
+            if (!file.exists()) return emptyList()
+            return runCatching {
+                SQLiteDatabase.openDatabase(file.path, null, SQLiteDatabase.OPEN_READONLY).use { db ->
+                    db.rawQuery(
+                        "SELECT accountId, credentialKey FROM accounts WHERE providerType = 'ANTIGRAVITY'",
+                        null
+                    ).use { cursor ->
+                        buildList {
+                            while (cursor.moveToNext()) {
+                                add(LegacyRemovedAccount(cursor.getString(0), cursor.getString(1)))
+                            }
+                        }
+                    }
+                }
+            }.getOrDefault(emptyList())
+        }
+
         fun create(context: Context): UsagesDatabase =
             Room.databaseBuilder(
                 context.applicationContext,
                 UsagesDatabase::class.java,
                 "usages.db"
             )
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                 .build()
     }
 }

@@ -6,10 +6,8 @@ import com.usages.app.core.database.UsagesDatabase
 import com.usages.app.core.database.UsagesRepository
 import com.usages.app.core.model.ProviderType
 import com.usages.app.core.network.HttpClientFactory
-import com.usages.app.core.proxy.ProxyEngine
-import com.usages.app.core.proxy.SingBoxLocalProxyEngine
 import com.usages.app.core.security.SecureCredentialStore
-import com.usages.app.provider.antigravity.AntigravityProvider
+import com.usages.app.feature.widget.WidgetPrefsStore
 import com.usages.app.provider.deepseek.DeepSeekProvider
 import com.usages.app.provider.kimicode.KimiCodeProvider
 import com.usages.app.provider.opencode.OpenCodeProvider
@@ -25,9 +23,6 @@ class UsagesApplication : Application() {
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
-    lateinit var proxyEngine: ProxyEngine
-        private set
-
     lateinit var repository: UsagesRepository
         private set
 
@@ -38,16 +33,15 @@ class UsagesApplication : Application() {
         super.onCreate()
         QuotaAlertManager.ensureChannels(this)
 
+        val removedAccounts = UsagesDatabase.readLegacyAntigravityAccounts(this)
         val database = UsagesDatabase.create(this)
         val credentialStore = SecureCredentialStore(this)
         val httpClientFactory = HttpClientFactory()
-        proxyEngine = SingBoxLocalProxyEngine(scope = appScope, context = this)
 
         val providers = mapOf(
             ProviderType.KIMI_CODE to KimiCodeProvider(),
             ProviderType.OPENCODE_GO to OpenCodeProvider(ProviderType.OPENCODE_GO),
             ProviderType.OPENCODE_ZEN to OpenCodeProvider(ProviderType.OPENCODE_ZEN),
-            ProviderType.ANTIGRAVITY to AntigravityProvider(),
             ProviderType.DEEPSEEK to DeepSeekProvider()
         )
 
@@ -55,7 +49,6 @@ class UsagesApplication : Application() {
             context = this,
             database = database,
             credentialStore = credentialStore,
-            proxyEngine = proxyEngine,
             httpClientFactory = httpClientFactory,
             providers = providers,
             onSnapshotUpdated = { account, snapshot, notifiedWindows ->
@@ -73,6 +66,7 @@ class UsagesApplication : Application() {
             },
             onAccountDeleted = { accountId ->
                 QuotaAlertManager.cancelAccountAlarms(this, accountId)
+                WidgetPrefsStore.removeAccount(this, accountId)
             }
         )
 
@@ -82,10 +76,16 @@ class UsagesApplication : Application() {
             repository = repository,
             onAccountCleared = { accountId ->
                 QuotaAlertManager.cancelAccountAlarms(this, accountId)
+                WidgetPrefsStore.removeAccount(this, accountId)
             }
         )
 
         appScope.launch {
+            removedAccounts.forEach { account ->
+                credentialStore.deleteSecret(account.credentialKey)
+                QuotaAlertManager.cancelAccountAlarms(this@UsagesApplication, account.accountId)
+                WidgetPrefsStore.removeAccount(this@UsagesApplication, account.accountId)
+            }
             val settings = repository.settingsFlow.first()
             QuotaSyncWorker.schedulePeriodic(this@UsagesApplication, settings.refreshIntervalMinutes)
             if (settings.enablePersistentStatusNotification) {

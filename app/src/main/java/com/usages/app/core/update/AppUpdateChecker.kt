@@ -73,8 +73,10 @@ object AppUpdateChecker {
             Triple(name, url, size)
         }
 
-        // Prefer signed arm64 release APK, then any signed release APK, excluding unsigned/debug
         val chosenAsset = assets.firstOrNull { (name, _, _) ->
+            val lower = name.lowercase()
+            lower.endsWith(".apk") && lower.contains("universal") && lower.contains("release") && !lower.contains("unsigned")
+        } ?: assets.firstOrNull { (name, _, _) ->
             val lower = name.lowercase()
             lower.endsWith(".apk") && lower.contains("arm64") && lower.contains("release") && !lower.contains("unsigned")
         } ?: assets.firstOrNull { (name, _, _) ->

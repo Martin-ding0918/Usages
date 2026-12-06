@@ -46,6 +46,24 @@ object WidgetPrefsStore {
         editor.commit()
     }
 
+    fun removeAccount(context: Context, accountId: String) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val editor = prefs.edit()
+        prefs.all.forEach { (key, value) ->
+            when {
+                key.startsWith(KEY_SINGLE_PREFIX) && value == accountId -> editor.remove(key)
+                key.startsWith(KEY_MULTI_PREFIX) && value is Set<*> -> {
+                    val selected = value.filterIsInstance<String>()
+                    if (accountId in selected) {
+                        val updated = selected.toSet() - accountId
+                        if (updated.isEmpty()) editor.remove(key) else editor.putStringSet(key, updated)
+                    }
+                }
+            }
+        }
+        editor.apply()
+    }
+
     fun remove(context: Context, appWidgetId: Int) {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         prefs.edit()

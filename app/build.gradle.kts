@@ -21,13 +21,6 @@ val hasReleaseSigning = !releaseKeystorePath.isNullOrBlank() &&
     !releaseKeyPassword.isNullOrBlank() &&
     file(releaseKeystorePath).exists()
 
-val antigravityClientId = System.getenv("ANTIGRAVITY_CLIENT_ID")
-    ?: providers.gradleProperty("ANTIGRAVITY_CLIENT_ID").orNull
-    ?: ""
-val antigravityClientSecret = System.getenv("ANTIGRAVITY_CLIENT_SECRET")
-    ?: providers.gradleProperty("ANTIGRAVITY_CLIENT_SECRET").orNull
-    ?: ""
-
 android {
     namespace = "com.usages.app"
     compileSdk = 35
@@ -36,17 +29,10 @@ android {
         applicationId = "com.usages.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 7
-        versionName = "1.4.2"
-
-        buildConfigField("String", "ANTIGRAVITY_CLIENT_ID", "\"${antigravityClientId.replace("\"", "\\\"")}\"")
-        buildConfigField("String", "ANTIGRAVITY_CLIENT_SECRET", "\"${antigravityClientSecret.replace("\"", "\\\"")}\"")
+        versionCode = 9
+        versionName = "1.5.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-
-        ndk {
-            abiFilters += listOf("arm64-v8a")
-        }
     }
 
     signingConfigs {
@@ -66,6 +52,13 @@ android {
         debug {
             applicationIdSuffix = ".debug"
             versionNameSuffix = "-debug"
+            isDebuggable = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
         }
         release {
             isMinifyEnabled = true
@@ -95,9 +88,6 @@ android {
     }
 
     packaging {
-        jniLibs {
-            useLegacyPackaging = true
-        }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
@@ -105,9 +95,6 @@ android {
 }
 
 dependencies {
-    // Optional sing-box libbox.aar placed in app/libs/
-    implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.aar", "*.jar"))))
-
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.lifecycle.viewmodel.compose)
@@ -126,7 +113,6 @@ dependencies {
     implementation(libs.glance.material3)
 
     implementation(libs.okhttp)
-    implementation(libs.androidx.webkit)
 
     implementation(libs.room.runtime)
     implementation(libs.room.ktx)

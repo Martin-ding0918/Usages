@@ -35,9 +35,6 @@ class QuotaSyncWorker(
             throw ce
         } catch (_: Exception) {
             Result.retry()
-        } finally {
-            // Only release idle proxy instances so any active foreground request is never interrupted
-            app.proxyEngine.stopIfIdle()
         }
     }
 

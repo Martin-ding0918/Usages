@@ -13,8 +13,6 @@ import okhttp3.Request
 class DeepSeekProvider : QuotaProvider {
 
     override val providerType: ProviderType = ProviderType.DEEPSEEK
-    override val defaultRoutePolicy: RoutePolicy = RoutePolicy.Direct
-
     private val json = Json { ignoreUnknownKeys = true }
 
     override suspend fun fetchQuota(

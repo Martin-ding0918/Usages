@@ -3,12 +3,11 @@ package com.usages.app.core.model
 import kotlinx.serialization.Serializable
 
 @Serializable
-enum class ProviderType(val displayName: String, val defaultDirect: Boolean) {
-    KIMI_CODE("Kimi Code", defaultDirect = true),
-    OPENCODE_GO("OpenCode Go", defaultDirect = false),
-    OPENCODE_ZEN("OpenCode Zen", defaultDirect = false),
-    ANTIGRAVITY("Antigravity 反重力", defaultDirect = false),
-    DEEPSEEK("DeepSeek", defaultDirect = true)
+enum class ProviderType(val displayName: String) {
+    KIMI_CODE("Kimi Code"),
+    OPENCODE_GO("OpenCode Go"),
+    OPENCODE_ZEN("OpenCode Zen"),
+    DEEPSEEK("DeepSeek")
 }
 
 @Serializable
@@ -19,37 +18,10 @@ enum class ThemeMode(val displayName: String) {
 }
 
 @Serializable
-sealed interface RoutePolicy {
-    @Serializable
-    data object Direct : RoutePolicy
-
-    @Serializable
-    data object DefaultNode : RoutePolicy
-
-    @Serializable
-    data class SpecificNode(val nodeId: String) : RoutePolicy
-}
-
-@Serializable
-data class ProxyNode(
-    val id: String,
-    val name: String,
-    val protocol: String,
-    val host: String,
-    val port: Int,
-    val rawUri: String,
-    val singBoxOutboundJson: String,
-    val subscriptionUrl: String? = null,
-    val isDefault: Boolean = false,
-    val lastLatencyMs: Int? = null
-)
-
-@Serializable
 data class AccountConfig(
     val accountId: String,
     val providerType: ProviderType,
     val label: String,
-    val routePolicy: RoutePolicy,
     val credentialKey: String,
     val customEndpoint: String? = null,
     val isEnabled: Boolean = true,
@@ -116,19 +88,8 @@ data class ProviderQuotaSnapshot(
 sealed class QuotaException(message: String, cause: Throwable? = null) : Exception(message, cause) {
     class AuthExpired(message: String = "凭证无效或已过期，请重新导入") : QuotaException(message)
     class NetworkError(message: String, cause: Throwable? = null) : QuotaException(message, cause)
-    class ProxyUnavailable(message: String = "请先在节点页导入并选择可用节点") : QuotaException(message)
-    class ParseError(message: String, cause: Throwable? = null) : QuotaException(message)
+    class ParseError(message: String, cause: Throwable? = null) : QuotaException(message, cause)
 }
-
-@Serializable
-data class SubscriptionSource(
-    val url: String,
-    val name: String,
-    val viaDefaultNode: Boolean = false,
-    val lastUpdatedEpochMs: Long? = null,
-    val nodeCount: Int = 0,
-    val lastError: String? = null
-)
 
 @Serializable
 data class AppSettings(
@@ -136,7 +97,6 @@ data class AppSettings(
     val lowQuotaAlertThresholdPercent: Int = 85,
     val enableLowQuotaAlert: Boolean = true,
     val enableResetReminder: Boolean = true,
-    val enableProxyAutoFailover: Boolean = true,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val widgetBackgroundOpacity: Int = 92,
     val autoRefreshOnResumeMinutes: Int = 5,

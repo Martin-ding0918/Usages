@@ -78,7 +78,6 @@ private data class AppleWidgetPalette(
         if (remainingPercent < 20f) return danger
         return when (providerType) {
             ProviderType.KIMI_CODE -> if (isDark) Color(0xFF3B82F6) else Color(0xFF2563EB)
-            ProviderType.ANTIGRAVITY -> if (isDark) Color(0xFF8B5CF6) else Color(0xFF7C3AED)
             ProviderType.OPENCODE_GO, ProviderType.OPENCODE_ZEN -> if (isDark) Color(0xFF34D399) else Color(0xFF059669)
             ProviderType.DEEPSEEK -> Color(0xFF4D6BFE)
         }
@@ -135,7 +134,6 @@ private fun resolveAppleWidgetPalette(context: Context, settings: AppSettings): 
 
 private fun brandIconRes(providerType: ProviderType): Int = when (providerType) {
     ProviderType.KIMI_CODE -> R.drawable.ic_brand_kimi
-    ProviderType.ANTIGRAVITY -> R.drawable.ic_brand_antigravity
     ProviderType.OPENCODE_GO, ProviderType.OPENCODE_ZEN -> R.drawable.ic_brand_opencode
     ProviderType.DEEPSEEK -> R.drawable.ic_brand_deepseek
 }
@@ -144,7 +142,6 @@ private fun conciseTileName(item: AccountWithQuota): String {
     val label = item.account.label.trim()
     if (label.contains('@')) {
         return when (item.account.providerType) {
-            ProviderType.ANTIGRAVITY -> "Antigravity"
             ProviderType.KIMI_CODE -> "Kimi"
             ProviderType.OPENCODE_GO -> "OpenCode"
             ProviderType.OPENCODE_ZEN -> "OpenCode"
@@ -153,7 +150,6 @@ private fun conciseTileName(item: AccountWithQuota): String {
     }
     return when {
         label.equals("Kimi Code", ignoreCase = true) -> "Kimi"
-        label.equals("Antigravity 反重力", ignoreCase = true) -> "Antigravity"
         label.equals("OpenCode Go", ignoreCase = true) -> "OpenCode"
         else -> label
     }
@@ -813,7 +809,7 @@ private fun MultiAccountContent(
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    text = "暂无订阅账号，点击添加 Kimi / Antigravity / OpenCode / DeepSeek",
+                    text = "暂无订阅账号，点击添加 Kimi / OpenCode / DeepSeek",
                     style = TextStyle(color = ColorProvider(palette.muted), fontSize = 12.sp)
                 )
             }

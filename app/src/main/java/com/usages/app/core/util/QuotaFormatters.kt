@@ -72,7 +72,7 @@ object QuotaFormatters {
 
     /**
      * Selects up to [maxCount] representative windows for compact surfaces (such as home widgets).
-     * When more than [maxCount] windows exist (e.g. Antigravity's 4 family/period buckets), prefers
+     * When more than [maxCount] windows exist, prefers
      * pairing the highest-usage short window (5h/rolling) with the highest-usage long window (weekly/monthly).
      */
     fun selectHighlightWindows(

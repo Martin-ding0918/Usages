@@ -2,11 +2,9 @@ package com.usages.app.core.backup
 
 import com.usages.app.core.model.AccountConfig
 import com.usages.app.core.model.AppSettings
-import com.usages.app.core.model.ProxyNode
-import com.usages.app.core.model.SubscriptionSource
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.*
 import java.nio.charset.StandardCharsets
 import java.security.SecureRandom
 import java.util.Base64
@@ -28,9 +26,8 @@ data class UsagesBackupPayload(
     val exportedAtEpochMs: Long,
     val appVersion: String,
     val settings: AppSettings,
-    val subscriptions: List<SubscriptionSource>,
-    val nodes: List<ProxyNode>,
-    val accounts: List<BackupAccountItem>
+    val accounts: List<BackupAccountItem>,
+    val ignoredAccountCount: Int = 0
 )
 
 @Serializable
@@ -45,7 +42,7 @@ data class EncryptedBackupEnvelope(
 ) {
     companion object {
         const val FORMAT_MAGIC = "usages-backup"
-        const val CURRENT_SCHEMA_VERSION = 1
+        const val CURRENT_SCHEMA_VERSION = 2
         const val KDF_ALGORITHM = "PBKDF2WithHmacSHA256"
         const val DEFAULT_ITERATIONS = 120_000
     }
@@ -74,7 +71,7 @@ object BackupCrypto {
         val salt = ByteArray(SALT_BYTES).also { random.nextBytes(it) }
         val iv = ByteArray(IV_BYTES).also { random.nextBytes(it) }
 
-        val key = deriveAesKey(passphrase, salt, EncryptedBackupEnvelope.DEFAULT_ITERATIONS)
+        val key = deriveKey(passphrase.toCharArray(), salt, EncryptedBackupEnvelope.DEFAULT_ITERATIONS)
         val plainBytes = json.encodeToString(payload).toByteArray(StandardCharsets.UTF_8)
 
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
@@ -116,7 +113,7 @@ object BackupCrypto {
         val cipherBytes = runCatching { Base64.getDecoder().decode(envelope.ciphertextBase64) }
             .getOrElse { throw IllegalArgumentException("备份文件已损坏（密文无效）") }
 
-        val key = deriveAesKey(passphrase, salt, envelope.iterations)
+        val key = deriveKey(passphrase.toCharArray(), salt, envelope.iterations)
         val plainBytes = try {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_BITS, iv))
@@ -129,14 +126,46 @@ object BackupCrypto {
         }
 
         return runCatching {
-            json.decodeFromString<UsagesBackupPayload>(String(plainBytes, StandardCharsets.UTF_8))
+            decodePayload(String(plainBytes, StandardCharsets.UTF_8), envelope.schemaVersion)
         }.getOrElse {
-            throw IllegalArgumentException("解密成功但备份内容解析失败")
+            throw IllegalArgumentException("解密成功但备份内容解析失败", it)
         }
     }
 
-    private fun deriveAesKey(passphrase: String, salt: ByteArray, iterations: Int): SecretKeySpec {
-        val spec = PBEKeySpec(passphrase.toCharArray(), salt, iterations, KEY_BITS)
+    internal fun decodePayload(rawJson: String, schemaVersion: Int): UsagesBackupPayload = when (schemaVersion) {
+        1 -> decodeLegacyPayload(rawJson)
+        EncryptedBackupEnvelope.CURRENT_SCHEMA_VERSION -> json.decodeFromString(rawJson)
+        else -> throw IllegalArgumentException("不支持的备份版本")
+    }
+
+    private fun decodeLegacyPayload(rawJson: String): UsagesBackupPayload {
+        val root = json.parseToJsonElement(rawJson).jsonObject
+        var ignoredAccountCount = 0
+        val accounts = root["accounts"]?.jsonArray.orEmpty().mapNotNull { element ->
+            val item = element as? JsonObject ?: return@mapNotNull null
+            val config = item["config"] as? JsonObject ?: return@mapNotNull null
+            val provider = (config["providerType"] as? JsonPrimitive)?.contentOrNull
+            if (provider == "ANTIGRAVITY") {
+                ignoredAccountCount++
+                return@mapNotNull null
+            }
+            BackupAccountItem(
+                config = json.decodeFromJsonElement<AccountConfig>(config),
+                credential = item["credential"]?.jsonPrimitive?.content
+                    ?: throw IllegalArgumentException("账号凭证缺失")
+            )
+        }
+        return UsagesBackupPayload(
+            exportedAtEpochMs = root.getValue("exportedAtEpochMs").jsonPrimitive.long,
+            appVersion = root.getValue("appVersion").jsonPrimitive.content,
+            settings = json.decodeFromJsonElement(root.getValue("settings")),
+            accounts = accounts,
+            ignoredAccountCount = ignoredAccountCount
+        )
+    }
+
+    private fun deriveKey(password: CharArray, salt: ByteArray, iterations: Int): SecretKeySpec {
+        val spec = PBEKeySpec(password, salt, iterations, KEY_BITS)
         return try {
             val factory = SecretKeyFactory.getInstance(EncryptedBackupEnvelope.KDF_ALGORITHM)
             val encoded = factory.generateSecret(spec).encoded

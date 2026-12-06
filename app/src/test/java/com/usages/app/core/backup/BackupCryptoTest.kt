@@ -9,48 +9,23 @@ class BackupCryptoTest {
 
     private fun samplePayload(): UsagesBackupPayload = UsagesBackupPayload(
         exportedAtEpochMs = 1_760_000_000_000L,
-        appVersion = "1.2.0",
+        appVersion = "1.5.0",
         settings = AppSettings(
             refreshIntervalMinutes = 60L,
             lowQuotaAlertThresholdPercent = 80,
             enableLowQuotaAlert = true,
-            enableResetReminder = true,
-            enableProxyAutoFailover = false
-        ),
-        subscriptions = listOf(
-            SubscriptionSource(
-                url = "https://sub.example.com/clash.yaml",
-                name = "MySub",
-                viaDefaultNode = true,
-                lastUpdatedEpochMs = 1_760_000_000_000L,
-                nodeCount = 12
-            )
-        ),
-        nodes = listOf(
-            ProxyNode(
-                id = "node-1",
-                name = "JP-01",
-                protocol = "vless",
-                host = "jp.example.com",
-                port = 443,
-                rawUri = "vless://uuid@jp.example.com:443#JP-01",
-                singBoxOutboundJson = "{\"type\":\"vless\"}",
-                subscriptionUrl = "https://sub.example.com/clash.yaml",
-                isDefault = true,
-                lastLatencyMs = 88
-            )
+            enableResetReminder = true
         ),
         accounts = listOf(
             BackupAccountItem(
                 config = AccountConfig(
                     accountId = "acc-1",
-                    providerType = ProviderType.ANTIGRAVITY,
-                    label = "test@gmail.com",
-                    routePolicy = RoutePolicy.SpecificNode("node-1"),
+                    providerType = ProviderType.KIMI_CODE,
+                    label = "Kimi 主号",
                     credentialKey = "cred_acc-1",
                     sortOrder = 2
                 ),
-                credential = "{\"refresh_token\":\"1//secret-refresh\"}"
+                credential = "secret-coding-plan-key"
             )
         )
     )
@@ -61,10 +36,61 @@ class BackupCryptoTest {
         val encrypted = BackupCrypto.encrypt(original, "my-strong-pass-123")
         val envelopeText = String(encrypted)
         assertTrue(envelopeText.contains("\"usages-backup\""))
-        assertTrue(!envelopeText.contains("secret-refresh"))
+        assertTrue(envelopeText.contains("\"schemaVersion\": 2"))
+        assertTrue(!envelopeText.contains("secret-coding-plan-key"))
 
         val decrypted = BackupCrypto.decrypt(encrypted, "my-strong-pass-123")
         assertEquals(original, decrypted)
+    }
+
+    @Test
+    fun decodeLegacyPayload_keepsSupportedAccountsAndSkipsRemovedFeatures() {
+        val legacyJson = """
+            {
+              "exportedAtEpochMs": 1760000000000,
+              "appVersion": "1.4.2",
+              "settings": {
+                "refreshIntervalMinutes": 60,
+                "enableProxyAutoFailover": true
+              },
+              "subscriptions": [{"url": "https://example.com/sub"}],
+              "nodes": [{"id": "node-1", "rawUri": "vless://secret"}],
+              "accounts": [
+                {
+                  "config": {
+                    "accountId": "ag-1",
+                    "providerType": "ANTIGRAVITY",
+                    "label": "旧反重力账号",
+                    "routePolicy": {"type": "DefaultNode"},
+                    "credentialKey": "cred_ag-1"
+                  },
+                  "credential": "ag-secret"
+                },
+                {
+                  "config": {
+                    "accountId": "kimi-1",
+                    "providerType": "KIMI_CODE",
+                    "label": "Kimi 主号",
+                    "routePolicy": {"type": "Direct"},
+                    "credentialKey": "cred_kimi-1",
+                    "customEndpoint": null,
+                    "isEnabled": true,
+                    "sortOrder": 3
+                  },
+                  "credential": "kimi-secret"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val payload = BackupCrypto.decodePayload(legacyJson, schemaVersion = 1)
+
+        assertEquals(1, payload.ignoredAccountCount)
+        assertEquals(1, payload.accounts.size)
+        assertEquals("kimi-1", payload.accounts.single().config.accountId)
+        assertEquals(ProviderType.KIMI_CODE, payload.accounts.single().config.providerType)
+        assertEquals("kimi-secret", payload.accounts.single().credential)
+        assertEquals(60L, payload.settings.refreshIntervalMinutes)
     }
 
     @Test

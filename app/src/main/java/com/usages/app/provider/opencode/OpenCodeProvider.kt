@@ -12,13 +12,11 @@ import java.time.Instant
 
 /**
  * OpenCode provider supporting both OpenCode Go (5h / 7d / 1mo subscription windows)
- * and OpenCode Zen (prepaid credit balance). Defaults to RoutePolicy.DefaultNode.
+ * and OpenCode Zen (prepaid credit balance).
  */
 class OpenCodeProvider(
     override val providerType: ProviderType
 ) : QuotaProvider {
-    override val defaultRoutePolicy: RoutePolicy = RoutePolicy.DefaultNode
-
     private val json = Json { ignoreUnknownKeys = true }
 
     override suspend fun fetchQuota(
@@ -64,7 +62,7 @@ class OpenCodeProvider(
         }.recoverCatching { err ->
             if (err is CancellationException) throw err
             if (err is QuotaException) throw err
-            throw QuotaException.NetworkError("OpenCode 节点连接失败: ${err.message}", err)
+            throw QuotaException.NetworkError("OpenCode 网络连接失败: ${err.message}", err)
         }
     }
 
