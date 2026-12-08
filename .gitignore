@@ -11,3 +11,7 @@
 *.jks
 *.keystore
 app/src/main/jniLibs/*/libsingbox.so
+
+# Machine-local operations; never commit
+/scripts/
+/local/

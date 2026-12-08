@@ -45,6 +45,10 @@
 
 本项目为独立开源的第三方客户端工具，与 Kimi / Moonshot AI、DeepSeek、OpenCode 等服务提供商均无任何官方关联。请遵守各平台的服务条款。
 
+## 文档治理
+
+GitHub `main` 是对外文档的唯一权威来源。文档编辑流程、换行符约定和本地运维文件边界见 [文档治理与本地文件边界](docs/DOCUMENTATION-GOVERNANCE.md)。
+
 ## 开源协议
 
 本项目基于 [GNU General Public License v3.0](./LICENSE) 开源。
